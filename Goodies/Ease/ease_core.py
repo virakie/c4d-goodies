@@ -48,7 +48,9 @@ import json
 import math
 import os
 import shutil
+import sys
 import time
+import types
 import traceback
 
 import c4d
@@ -101,22 +103,37 @@ def is_simple(curve):
 def to_text(curve):
     if is_simple(curve):
         a, b = curve
-        return "%.2f, %.2f, %.2f, %.2f" % tuple(round(x, 2) + 0.0 for x in (a[4], a[5], 1.0 + b[2], 1.0 + b[3]))
-    return json.dumps([[round(x, 4) for x in n] for n in curve])
+        return ", ".join("%.10g" % x for x in (a[4], a[5], 1+b[2], 1+b[3]))
+    return json.dumps(curve, separators=(",", ":"))
+
+
+def _validated(nodes):
+    if not isinstance(nodes, list) or len(nodes)<2 or not all(isinstance(n,list) and len(n) in (6,7) for n in nodes):
+        raise ValueError("Invalid curve nodes")
+    nodes = [[float(x) for x in n] for n in nodes]
+    # Older Steps presets have a small endpoint error from bisection.
+    if all(is_step(n) for n in nodes[:-1]):
+        if abs(nodes[0][1]) < 1e-5:
+            nodes[0][1] = 0.0
+        if abs(nodes[-1][1]-1) < 1e-5:
+            nodes[-1][1] = 1.0
+    if (any(not math.isfinite(x) for n in nodes for x in n)
+            or nodes[0][:2] != [0,0] or nodes[-1][:2] != [1,1]
+            or any(b[0]<=a[0] for a,b in zip(nodes,nodes[1:]))):
+        raise ValueError("Check curve endpoints and time order")
+    return nodes
 
 
 def parse(text):
     """'0.63,0.03,0.58,1', 'cubic-bezier(0.63, 0.03, 0.58, 1)' or node JSON."""
     text = (text or "").strip()
-    if text.startswith("[["):
-        nodes = json.loads(text)
-        if len(nodes) >= 2 and all(len(n) in (6, 7) for n in nodes):
-            return [[float(x) for x in n] for n in nodes]
-        raise ValueError("expected a list of [t, v, lt, lv, rt, rv] nodes")
-    inner = text[text.find("(") + 1:text.rfind(")")] if "(" in text else text
-    nums = [float(x) for x in inner.replace(";", ",").split(",") if x.strip()]
-    if len(nums) != 4:
-        raise ValueError("expected four numbers: x1, y1, x2, y2")
+    if text.startswith("["):
+        return _validated(json.loads(text))
+    if text.lower().startswith("cubic-bezier(") and text.endswith(")"):
+        text = text[text.index("(")+1:-1]
+    nums = [float(x) for x in text.replace(";", ",").split(",")]
+    if len(nums)!=4 or not all(math.isfinite(x) for x in nums):
+        raise ValueError("Expected four finite numbers")
     x1, y1, x2, y2 = nums
     return from_bezier(min(1.0, max(0.0, x1)), y1, min(1.0, max(0.0, x2)), y2)
 
@@ -149,6 +166,10 @@ def _bezier_segment(p0, p1, p2, p3, x):
 
 def evaluate(curve, x):
     """The curve's value at x (0..1)."""
+    if x <= curve[0][0]:
+        return curve[0][1]
+    if x >= curve[-1][0]:
+        return curve[-1][1]
     for a, c in zip(curve[:-1], curve[1:]):
         if x < c[0] or c is curve[-1]:
             if is_step(a):
@@ -306,6 +327,11 @@ def tangents(cv, i):
     return xl, vl, xr, vr
 
 
+def _precise_time(seconds):
+    scale = min(10000000, max(1, int(2000000000 / max(1., abs(seconds)))))
+    return c4d.BaseTime(round(seconds * scale), scale)
+
+
 def make_exact(cv, i, starts_segment):
     """Key i to exact bezier tangents without changing its other side.
     starts_segment: it starts an eased segment, so it becomes Spline; an end
@@ -320,9 +346,9 @@ def make_exact(cv, i, starts_segment):
     k[c4d.ID_CKEY_WEIGHTEDTANGENT] = True
     k[c4d.ID_CKEY_AUTOWEIGHT] = False
     k[c4d.ID_CKEY_BREAK] = True
-    k.SetTimeLeft(cv, c4d.BaseTime(lt))
+    k.SetTimeLeft(cv, _precise_time(lt))
     k.SetValueLeft(cv, lv)
-    k.SetTimeRight(cv, c4d.BaseTime(rt))
+    k.SetTimeRight(cv, _precise_time(rt))
     k.SetValueRight(cv, rv)
     return k
 
@@ -349,7 +375,7 @@ def _start(cv, i, node, dt, dv):
         cv.GetKey(i).SetInterpolation(cv, c4d.CINTERPOLATION_STEP)
     else:
         k = make_exact(cv, i, True)
-        k.SetTimeRight(cv, c4d.BaseTime(node[4] * dt))
+        k.SetTimeRight(cv, _precise_time(node[4] * dt))
         k.SetValueRight(cv, node[5] * dv)
 
 
@@ -368,17 +394,17 @@ def apply_segment(doc, cv, i, j, curve):
     _start(cv, i, curve[0], dt, dv)
     if not is_step(curve[-2]):
         end = make_exact(cv, j, False)
-        end.SetTimeLeft(cv, c4d.BaseTime(curve[-1][2] * dt))
+        end.SetTimeLeft(cv, _precise_time(curve[-1][2] * dt))
         end.SetValueLeft(cv, curve[-1][3] * dv)
     added = 0
     for node in curve[1:-1]:
-        res = cv.AddKey(c4d.BaseTime(ta + node[0] * dt))
+        res = cv.AddKey(_precise_time(ta + node[0] * dt))
         if not res:
             continue
         k, idx = res["key"], res["nidx"]
         k.SetValue(cv, va + node[1] * dv)
         make_exact(cv, idx, True)
-        k.SetTimeLeft(cv, c4d.BaseTime(node[2] * dt))
+        k.SetTimeLeft(cv, _precise_time(node[2] * dt))
         k.SetValueLeft(cv, node[3] * dv)
         _start(cv, idx, node, dt, dv)
         k[c4d.ID_CKEY_BREAKDOWN] = True
@@ -391,28 +417,56 @@ def apply_segment(doc, cv, i, j, curve):
 def apply(doc, curve):
     """curve onto every selected key pair. Returns a status line."""
     segs, added, flat_multi = 0, 0, 0
+    try:
+        curve = _validated(curve)
+    except (ValueError, TypeError, OverflowError):
+        return "Invalid curve. Check the values and timing."
+    jobs, skipped = [], 0
+    for tr in tracks(doc):
+        cv = tr.GetCurve()
+        todo = pairs(cv)
+        if not todo:
+            continue
+        owner = tr.GetMain()
+        if isinstance(owner, c4d.BaseTag):
+            owner = owner.GetObject()
+        layer = owner.GetLayerObject(doc) if owner else None
+        if layer and layer.GetLayerData(doc).get("locked"):
+            skipped += len(todo)
+            continue
+        valid = []
+        for i,j in reversed(todo):
+            a,b = cv.GetKey(i), cv.GetKey(j)
+            if not is_simple(curve) and abs(b.GetValue()-a.GetValue()) <= EPS:
+                flat_multi += 1
+                continue
+            t,u = a.GetTime().Get(), b.GetTime().Get()
+            times = [t] + [_precise_time(t+n[0]*(u-t)).Get() for n in curve[1:-1]] + [u]
+            if u-t <= EPS or any(y<=x for x,y in zip(times,times[1:])):
+                return "Keys too close together. Increase their spacing."
+            valid.append((i,j))
+        if valid:
+            jobs.append((tr,cv,valid))
+    if not jobs:
+        if skipped:
+            return "Unlock the selected layers to apply easing."
+        if flat_multi:
+            return "Choose keys with different values."
+        return "Select two neighbouring keys in the Timeline."
     doc.StartUndo()
     try:
-        for tr in list(tracks(doc)):
-            cv = tr.GetCurve()
-            todo = pairs(cv)
-            if not todo:
-                continue
+        for tr,cv,todo in jobs:
             doc.AddUndo(c4d.UNDOTYPE_CHANGE, tr)
-            for i, j in reversed(todo):              # right to left: in-betweens don't shift what's left to do
-                a, b = cv.GetKey(i), cv.GetKey(j)
-                if not is_simple(curve) and abs(b.GetValue() - a.GetValue()) <= EPS:
-                    flat_multi += 1                  # a bounce on a hold has nothing to scale
-                    continue
+            for i,j in todo:
                 added += apply_segment(doc, cv, i, j, curve)
                 segs += 1
-            tr.GetCurve().SetKeyDirty()
+            cv.SetKeyDirty()
     finally:
         doc.EndUndo()
     c4d.EventAdd()
-    if not segs and not flat_multi:
-        return "Select at least two neighbouring keys in the Timeline"
     text = "eased %d segment%s" % (segs, "" if segs == 1 else "s")
+    if skipped:
+        text += " (%d locked)" % skipped
     if added:
         text += " (+%d in-between keys)" % added
     if flat_multi:
@@ -425,14 +479,18 @@ def copy(doc):
     each key's interpolation: Linear copies straight, Step as a hold."""
     for tr in tracks(doc):
         cv = tr.GetCurve()
-        sel = [i for i in range(cv.GetKeyCount()) if is_selected(cv.GetKey(i)) and not is_breakdown(cv.GetKey(i))]
-        if len(sel) < 2:
+        runs = pairs(cv)
+        if not runs:
             continue
-        i, j = sel[0], sel[-1]
+        i,j = runs[0]
+        for start,end in runs[1:]:
+            if start != j:
+                break
+            j = end
         a, b = cv.GetKey(i), cv.GetKey(j)
         t0, v0 = a.GetTime().Get(), a.GetValue()
         dt, dv = b.GetTime().Get() - t0, b.GetValue() - v0
-        if abs(dv) <= EPS:
+        if dt <= EPS or abs(dv) <= EPS:
             return None, "Those keys hold one value - there is no ease to copy (pick keys that change)"
         nodes = []
         for k in range(i, j + 1):
@@ -479,7 +537,7 @@ def store(curve):
 def stored():
     try:
         with open(_clip_path(), encoding="utf-8") as fh:
-            return json.load(fh)
+            return _validated(json.load(fh))
     except Exception:
         return None
 
@@ -568,8 +626,7 @@ def user_presets():
         return []
     if key != _user_cache["key"]:
         try:
-            with open(_presets_path(), encoding="utf-8") as fh:
-                data = json.load(fh)
+            data = _read_presets(path)
             _user_cache["items"] = [(p["name"], p["curve"], p.get("meta")) for p in data if p.get("name") and p.get("curve")]
         except Exception:
             _user_cache["items"] = []
@@ -578,8 +635,18 @@ def user_presets():
 
 
 def save_user_presets(items):
-    with open(_presets_path(), "w", encoding="utf-8") as fh:
-        json.dump([{"name": n, "curve": c, "meta": m} for n, c, m in items], fh, indent=1)
+    import tempfile
+    path = _presets_path()
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as fh:
+        tmp = fh.name
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump([{"name": n, "curve": c, "meta": m} for n,c,m in items], fh, indent=1)
+        os.replace(tmp, path)
+        _user_cache["key"] = None
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def library_items():
@@ -636,7 +703,7 @@ PLAY_S, HOLD_S = 1.0, 0.35                 # preview: one second of motion, a sh
 
 
 def _status(dlg, text):
-    c4d.StatusSetText("Ease: " + text)
+    c4d.gui.StatusSetText("Ease: " + text)
     dlg.status_text = text
     try:
         if dlg.IsOpen():
@@ -662,7 +729,8 @@ def _ensure(dlg):
         for k, v in d.items():
             dlg.params[m].setdefault(k, v)
     if not isinstance(getattr(dlg, "saved", None), dict):
-        start = [list(n) for n in (getattr(dlg, "curve", None) or stored() or DEFAULT)]
+        # A fresh panel always opens on the default Bezier; the clipboard is only for Paste
+        start = [list(n) for n in (getattr(dlg, "curve", None) or DEFAULT)]
         dlg.saved = {"Bezier": start if is_simple(start) else [list(n) for n in DEFAULT],
                      "Custom": start if not is_simple(start) else [list(n) for n in DEFAULT]}
     if getattr(dlg, "mode", None) not in MODES:           # (also a panel left on the removed Wave tab)
@@ -684,6 +752,7 @@ def refresh(dlg, text=True, rebuild=False):
         dlg.curve = [list(n) for n in dlg.saved[dlg.mode]]
     try:
         if text:
+            dlg.invalid_curve = False
             dlg.SetString(E_CURVE, to_text(dlg.curve))
         if rebuild:
             _select_tab(dlg)
@@ -709,7 +778,10 @@ def set_curve(dlg, curve):
 
 def checkpoint(dlg, kind="state", snapshot=None):
     _ensure(dlg)
-    dlg.history.append((kind, snapshot or _state(dlg)))
+    snapshot = snapshot or _state(dlg)
+    if kind == "keys":
+        snapshot["document"] = c4d.documents.GetActiveDocument()
+    dlg.history.append((kind, snapshot))
     del dlg.history[:-200]
     dlg.future = []
     dlg.last_action = None
@@ -730,8 +802,15 @@ def undo(dlg, redo=False):
     if not src:
         _status(dlg, "nothing to redo" if redo else "nothing to undo")
         return
-    kind, snap = src.pop()
-    dst.append((kind, _state(dlg)))
+    kind, snap = src[-1]
+    current = _state(dlg)
+    if kind == "keys":
+        current["document"] = c4d.documents.GetActiveDocument()
+        if snap.get("document") != current["document"]:
+            _status(dlg, "Switch back to the original scene to undo or redo.")
+            return
+    src.pop()
+    dst.append((kind, current))
     if kind == "keys":
         doc = c4d.documents.GetActiveDocument()
         doc.DoRedo() if redo else doc.DoUndo()
@@ -768,6 +847,7 @@ def _button(dlg, bid, flags, label="", icon=None, primary=False, w=0, h=26, tip=
 
 
 def panel_layout(dlg):
+    register_panel(dlg)
     _ensure(dlg)
     dlg.buttons = {}
     dlg.show_library = ui_prefs().get("library", True)
@@ -881,6 +961,7 @@ def _build_params(dlg):
 
 
 def panel_init(dlg):
+    register_panel(dlg)
     _ensure(dlg)
     dlg.playing = getattr(dlg, "playing", False)
     dlg.timer_on = 0
@@ -891,7 +972,7 @@ def panel_init(dlg):
     dlg.HideElement(G_LIBCOL, not getattr(dlg, "show_library", True))
     dlg.LayoutChanged(G_MAIN)
     fill_profiles(dlg)
-    _status(dlg, "Ctrl+Z / Ctrl+Shift+Z undo and redo while the editor or library is focused")
+    _status(dlg, "Select neighbouring keys, choose a curve, then Apply.")
     return True
 
 
@@ -923,11 +1004,17 @@ def panel_command(dlg, id, msg):
         try:
             new = parse(dlg.GetString(E_CURVE))
         except Exception:
-            return True                              # half-typed: keep the last good curve
+            dlg.invalid_curve = True
+            _status(dlg, "Enter four numbers or valid curve data.")
+            return True
+        if getattr(dlg, "invalid_curve", False):
+            _status(dlg, "Curve updated")
+        dlg.invalid_curve = False
         if getattr(dlg, "last_action", None) != "text":
             checkpoint(dlg)                          # one undo step per bout of typing
         dlg.last_action = "text"
         mode = "Bezier" if is_simple(new) else "Custom"
+        dlg.sel = set()
         dlg.saved[mode] = new
         changed = mode != dlg.mode
         dlg.mode = mode
@@ -1008,6 +1095,9 @@ def panel_command(dlg, id, msg):
 
 
 def _apply_current(dlg, reverse_it=False):
+    if getattr(dlg, "invalid_curve", False):
+        _status(dlg, "Correct the curve text first.")
+        return
     before = _state(dlg)
     text = apply(c4d.documents.GetActiveDocument(), reverse(dlg.curve) if reverse_it else dlg.curve)
     if text.startswith("eased"):
@@ -1040,7 +1130,7 @@ def _paste(dlg, rev):
     if dlg.IsOpen():
         if text.startswith("eased"):
             checkpoint(dlg, "keys", before)
-        set_curve(dlg, curve)
+            set_curve(dlg, curve)
     _status(dlg, ("reversed: " if rev else "") + text)
 
 
@@ -1053,11 +1143,17 @@ def cmd_paste_reversed(dlg):
 
 
 def save_preset(dlg):
+    if getattr(dlg, "invalid_curve", False):
+        _status(dlg, "Correct the curve text first.")
+        return
     name = gui.RenameDialog("My Ease")               # None on Cancel (InputDialog can't tell)
     if not name or not name.strip():
         return
     name = name.strip()
-    items = [it for it in user_presets() if it[0] != name]
+    items = user_presets()
+    if any(it[0] == name for it in items) and not gui.QuestionDialog("Replace preset '%s'?" % name):
+        return
+    items = [it for it in items if it[0] != name]
     meta = {"mode": dlg.mode, "params": json.loads(json.dumps(dlg.params[dlg.mode]))} if dlg.mode in GENERATED else None
     items.insert(0, (name, [list(n) for n in dlg.curve], meta))
     save_user_presets(items)
@@ -1078,7 +1174,7 @@ def _frame(ua):
     w, h = ua.GetWidth(), ua.GetHeight()
     curve = ua.dlg.curve
     lock = getattr(ua, "range_lock", None)
-    if lock:
+    if lock and not _speed_view(ua.dlg):
         vmin, vmax = lock
     elif _speed_view(ua.dlg):
         sp = [v for _, v in _speed_samples(curve)] + [v for _, v in _speed_handles(curve)]
@@ -1138,7 +1234,9 @@ def _speed_at_s(curve, s):
     x = 3 * u * u * s * p1x + 3 * u * s * s * p2x + s * s * s
     dx = 3 * u * u * p1x + 6 * u * s * (p2x - p1x) + 3 * s * s * (1 - p2x)
     dy = 3 * u * u * p1y + 6 * u * s * (p2y - p1y) + 3 * s * s * (1 - p2y)
-    return x, max(-20.0, min(20.0, dy / max(dx, 1e-4)))
+    if dx == dy == 0 and s in (0,1):
+        return x, _speed_at_s(curve, 1e-6 if s==0 else 1-1e-6)[1]
+    return x, max(-100., min(100., dy / max(dx, 1e-15)))
 
 
 def _speed_samples(curve, n=120):
@@ -1146,25 +1244,18 @@ def _speed_samples(curve, n=120):
 
 
 def _speed_handles(curve):
-    """(where the handle sits, speed) at the start and the end.
-    The mapping: a handle sits at HALF its bezier handle's reach -
-    x1 / 2 from the start, (1 - x2) / 2 from the end - so the in-handle lives
-    in the left half, the out-handle in the right half, and they can't
-    cross. Both at the middle = x1 1, x2 0: the sharp spike. The height is
-    the real speed at that key (1 = linear's speed)."""
-    a, b = curve[0], curve[1]
-    x1, y1, x2, y2 = a[4], a[5], 1 + b[2], 1 + b[3]
-    return (x1 / 2.0, y1 / max(x1, 1e-4)), (1.0 - (1.0 - x2) / 2.0, (1 - y2) / max(1 - x2, 1e-4))
+    # Leave room to grab either handle at maximum influence.
+    return ((.48*curve[0][4], _speed_at_s(curve,0)[1]),
+            (1+.48*curve[1][2], _speed_at_s(curve,1)[1]))
 
 
 def _speed_move(curve, kind, t, v):
-    a, b = curve[0], curve[1]
-    if kind == "sp_in":                              # left half only: handle at x1 / 2
-        x1 = min(max(2.0 * t, 0.01), 1.0)
-        a[4], a[5] = x1, v * x1
-    else:                                            # right half only: handle at 1 - (1 - x2) / 2
-        x2 = min(max(1.0 - 2.0 * (1.0 - t), 0.0), 0.99)
-        b[2], b[3] = x2 - 1.0, -v * (1.0 - x2)
+    left = kind == "sp_in"
+    reach = min(.99, max(.01, (t if left else 1-t)/.48))
+    if left:
+        curve[0][4:6] = [reach, v*reach]
+    else:
+        curve[1][2:4] = [-reach, -v*reach]
 
 
 def _points(dlg):
@@ -1467,7 +1558,7 @@ def editor_input(ua, msg):
             if first is None or now is None:
                 continue
             ddx, ddy = now[0] - first[0], now[1] - first[1]
-            if not (ddx or ddy):
+            if not moved and not (ddx or ddy):
                 continue                           # a click is not a drag
             qual = now[2]
             if qual & c4d.QSHIFT:                  # Shift: only along the axis you're moving most
@@ -1475,10 +1566,8 @@ def editor_input(ua, msg):
                     ddy = 0
                 else:
                     ddx = 0
-            if not moved:
-                checkpoint(dlg, snapshot=before)     # one undo step per drag
-                moved = True
-            frn = _frame(ua)
+            moved = True
+            frn = fr
             t, v = _to_curve(frn, hx + ddx, hy + ddy)
             if hit[0] in ("sp_in", "sp_out"):
                 y0 = _to_px(frn, 0.0, 0.0)[1]
@@ -1493,10 +1582,15 @@ def editor_input(ua, msg):
                     _move(curve, kind, i, bt + d_t, bv + d_v, False, bool(qual & c4d.QALT) or len(group) > 1)
             refresh(dlg)
     finally:
-        ua.MouseDragEnd()
+        end_result = ua.MouseDragEnd()
         ua.range_lock = None
         ua.hot = None
         ua.Redraw()
+    if moved:
+        if c4d.MOUSEDRAGRESULT_ESCAPE in (res, end_result):
+            _restore(dlg, before)
+        else:
+            checkpoint(dlg, snapshot=before)
     return True
 
 
@@ -1697,6 +1791,7 @@ def load_preset(dlg, name, curve, mine, meta=None):
     dlg.picked = (mine, name)
     if meta and meta.get("mode") in GENERATED:
         dlg.mode = meta["mode"]
+        dlg.params[dlg.mode] = default_params()[dlg.mode]
         dlg.params[dlg.mode].update(json.loads(json.dumps(meta.get("params") or {})))
         refresh(dlg, rebuild=True)
     else:
@@ -1745,11 +1840,16 @@ def library_input(ua, msg):
             if idx is None:
                 return True
             if res == M_DELETE:
+                if not gui.QuestionDialog("Delete preset '%s'?" % name):
+                    return True
                 del items[idx]
                 _status(dlg, "deleted %s" % name)
             else:
                 new = gui.RenameDialog(name)            # None on Cancel
                 if not new or not new.strip():
+                    return True
+                if any(it[0] == new.strip() and k != idx for k,it in enumerate(items)):
+                    _status(dlg, "That preset name is already in use.")
                     return True
                 items[idx] = (new.strip(),) + tuple(items[idx][1:])
                 _status(dlg, "renamed to %s" % new.strip())
@@ -1817,7 +1917,7 @@ def _tip(ua):
     if bid == B_LIBTOGGLE:
         return "Hide the library" if getattr(dlg, "show_library", True) else "Show the library"
     if bid == B_SPEED:
-        return "Back to the value graph" if getattr(dlg, "speed", False) else             "Speed graph: speed over time - drag the handles for influence and speed, like AE"
+        return "Back to the value graph" if getattr(dlg, "speed", False) else "Drag sideways for influence, vertically for speed."
     if bid == B_PLAY:
         return "Stop the preview" if getattr(dlg, "playing", False) else "Preview the timing (loops)"
     return getattr(ua, "tip", "")
@@ -1959,16 +2059,21 @@ def button_draw(b, x1, y1, x2, y2):
     if b.bid == B_PLAY:
         icon = "stop" if getattr(b.dlg, "playing", False) else "play"
     b.DrawSetFont(c4d.FONT_BIG_BOLD if b.primary else c4d.FONT_DEFAULT)
-    tw = b.DrawGetTextWidth(b.label) if b.label else 0
+    label = b.label
+    if b.bid == B_PASTE_REV and w >= 30 + b.DrawGetTextWidth("Paste Reversed"):
+        label = "Paste Reversed"
+    elif b.bid == B_SPEED and _speed_view(b.dlg):
+        label = "Value Graph"
+    tw = b.DrawGetTextWidth(label) if label else 0
     s = 14.0
-    gap = 6 if (icon and b.label) else 0
+    gap = 6 if (icon and label) else 0
     total = (s if icon else 0) + gap + tw
     x = (w - total) / 2.0
     if icon:
         _icon(b, icon, x + s / 2.0, h / 2.0, s, C_ICON)
-    if b.label:
+    if label:
         b.DrawSetTextCol(c4d.Vector(1.0) if b.primary else C_ICON, c4d.COLOR_TRANS)
-        b.DrawText(b.label, int(x + (s if icon else 0) + gap), int((h - b.DrawGetFontHeight()) / 2))
+        b.DrawText(label, int(x + (s if icon else 0) + gap), int((h - b.DrawGetFontHeight()) / 2))
 
 
 def button_input(b, msg):
@@ -1988,14 +2093,18 @@ def button_input(b, msg):
     b.Redraw()
     mx, my = float(msg.GetInt32(c4d.BFM_INPUT_X)), float(msg.GetInt32(c4d.BFM_INPUT_Y))
     b.MouseDragStart(c4d.KEY_MLEFT, mx, my, c4d.MOUSEDRAGFLAGS_DONTHIDEMOUSE | c4d.MOUSEDRAGFLAGS_NOMOVE)
-    while True:
-        res, dx, dy, ch = b.MouseDrag()
-        if res != c4d.MOUSEDRAGRESULT_CONTINUE:
-            break
-    b.MouseDragEnd()
-    b.down = False
-    b.Redraw()
-    panel_command(b.dlg, b.bid, None)             # fires on release, like a button
+    try:
+        while True:
+            res, dx, dy, ch = b.MouseDrag()
+            if res != c4d.MOUSEDRAGRESULT_CONTINUE:
+                break
+    finally:
+        end_result = b.MouseDragEnd()
+        b.down = False
+        b.Redraw()
+    if c4d.MOUSEDRAGRESULT_ESCAPE in (res,end_result) or not _cursor_over(b):
+        return True
+    panel_command(b.dlg, b.bid, None)
     try:
         b.dlg.Activate(UA_EDITOR)                 # don't keep focus: a focused area gets C4D's focus tint
     except Exception:
@@ -2248,8 +2357,33 @@ def _read_presets(path):
         if not isinstance(p, dict):
             continue                                 # junk entries are skipped, not fatal
         c = p.get("curve")
-        if p.get("name") and isinstance(c, list) and len(c) >= 2 and                 all(isinstance(n, list) and len(n) in (6, 7) for n in c):
-            out.append({"name": str(p["name"]), "curve": c, "meta": p.get("meta")})
+        if not p.get("name"):
+            continue
+        try:
+            c = _validated(c)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        meta = p.get("meta")
+        if isinstance(meta, dict) and meta.get("mode") in GENERATED:
+            mode = meta["mode"]
+            try:
+                params = meta["params"]
+                clean = {"reversed": bool(params.get("reversed"))}
+                for key, _, kind, low, high, _, default in PARAMS[mode]:
+                    value = float(params.get(key, default))
+                    if not low <= value <= high:
+                        raise ValueError
+                    clean[key] = int(value) if kind == "int" else value
+                if mode == "Steps" and "ease" in params:
+                    clean["ease"] = _validated(params["ease"])
+                    if not is_simple(clean["ease"]):
+                        raise ValueError
+                meta = {"mode": mode, "params": clean}
+            except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
+                meta = None
+        else:
+            meta = None
+        out.append({"name": str(p["name"]), "curve": c, "meta": meta})
     return out
 
 
@@ -2316,3 +2450,118 @@ def profile_menu(dlg):
         save_ui_prefs(builtins=not builtins)
         dlg.library.LayoutChanged()
         dlg.library.Redraw()
+
+
+# ═════════════════════════════════════════════════════════════ for other plugins
+# Easeline's timeline drives this panel instead of having its own ease editor.
+# The panel object is kept in a module that survives hot reloads; it is set the
+# first time the panel builds its layout (open_panel() opens it if needed).
+
+PANEL_ID = 1066643
+
+
+def _holder():
+    m = sys.modules.get("__goodies_ease__")
+    if m is None:
+        m = types.ModuleType("__goodies_ease__")
+        m.PANEL = None
+        sys.modules["__goodies_ease__"] = m
+    return m
+
+
+def register_panel(dlg):
+    _holder().PANEL = dlg
+
+
+def panel():
+    """The Ease panel object (open or not). ease.pyp registers it at startup; an
+    older ease.pyp doesn't, so then it is found once among Python's objects."""
+    h = _holder()
+    if h.PANEL is None:
+        import gc
+        for o in gc.get_objects():
+            if type(o).__name__ == "Panel" and isinstance(o, gui.GeDialog) and hasattr(o, "editor"):
+                h.PANEL = o
+                break
+    return h.PANEL
+
+
+class _NoPanel(object):
+    """Stands in for a panel that was never opened (status goes to C4D's bar)."""
+    def IsOpen(self):
+        return False
+
+    def SetString(self, *a):
+        pass
+
+
+def _panel_or_stub():
+    return panel() or _NoPanel()
+
+
+def open_panel():
+    p = panel()
+    if p is None:
+        c4d.CallCommand(PANEL_ID)
+    elif not p.IsOpen():
+        p.Open(c4d.DLG_TYPE_ASYNC, PANEL_ID, defaultw=420, defaulth=520)
+    return panel()
+
+
+def show_keys(doc=None):
+    """The selected keys' ease into the editor, like Copy but leaving the
+    clipboard alone (so Paste still pastes what you copied). Status text."""
+    p = open_panel()
+    curve, text = copy(doc or c4d.documents.GetActiveDocument())
+    if not p:
+        return text
+    _ensure(p)
+    if curve:
+        checkpoint(p)
+        set_curve(p, curve)
+        text = text.replace("copied", "showing", 1)
+    _status(p, text)
+    return text
+
+
+def apply_panel(reverse_it=False):
+    """APPLY the panel's current curve (the default ease if it was never opened)."""
+    p = panel()
+    if p is None:
+        text = apply(c4d.documents.GetActiveDocument(), reverse(DEFAULT) if reverse_it else DEFAULT)
+        log(text)
+        return text
+    _ensure(p)
+    if not getattr(p, "curve", None):
+        refresh(p, text=False)
+    _apply_current(p, reverse_it)
+    return getattr(p, "status_text", "")
+
+
+def apply_preset(name, curve, meta=None, reverse_it=False):
+    """Apply a library preset, and show it in the panel if that is open."""
+    p = panel()
+    doc = c4d.documents.GetActiveDocument()
+    if p is not None and p.IsOpen():
+        _ensure(p)
+        before = _state(p)
+        load_preset(p, name, curve, False, meta)
+        text = apply(doc, reverse(p.curve) if reverse_it else p.curve)
+        if text.startswith("eased"):
+            p.history.pop()  # combine loading and applying into one action
+            checkpoint(p, "keys", before)
+        _status(p, "%s: %s" % (name, text))
+        return "%s: %s" % (name, text)
+    return "%s: %s" % (name, apply(doc, reverse(curve) if reverse_it else curve))
+
+
+def copy_keys():
+    p = _panel_or_stub()
+    cmd_copy(p)
+    return getattr(p, "status_text", "")
+
+
+def paste_keys(reverse_it=False):
+    p = _panel_or_stub()
+    _paste(p, reverse_it)
+    return getattr(p, "status_text", "")

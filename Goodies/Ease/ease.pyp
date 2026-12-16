@@ -18,6 +18,7 @@ whenever it changes - edit it and the next redraw / click runs the new code.
 import importlib
 import os
 import sys
+import types
 
 import c4d
 from c4d import plugins, gui, bitmaps
@@ -101,6 +102,9 @@ class Panel(gui.GeDialog):
 
 
 PANEL = Panel()
+_reg = types.ModuleType("__goodies_ease__")          # other plugins (Easeline) find the panel here
+_reg.PANEL = PANEL
+sys.modules["__goodies_ease__"] = _reg
 
 
 class OpenPanel(plugins.CommandData):
