@@ -1,5 +1,11 @@
 # Change Log
 
+**1.4.1** _(16.12.2026)_
+- Library: materials build again in Cinema 4D 2027, which refused to set up a material before it was in the scene.
+- Ease: more exact key timing, clearer messages when a curve or selection can't be used, locked layers are skipped, and it asks before replacing or deleting a preset.
+- Eyeballer and Library: docked panels can be made much shorter. Eyeballer scrolls when it runs out of room.
+- Removed Tune.
+
 **1.4.0** _(01.10.2026)_
 - Eyeballer: a tonal balance meter (Shadow / Mid / Light) above the Brightness and Light & Shadow views, with targets under Options > Balance target: 60/30/10, Low-key, High contrast, Spotlight, Moody even, Mid-key and High-key. The tip names the tone that is furthest off and what to change in the lighting.
 - Eyeballer: finds the render inside the Redshift RenderView reliably, including dark-grey and black backgrounds.

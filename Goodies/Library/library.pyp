@@ -789,8 +789,21 @@ def _nodes(graph, asset):
     return found
 
 
-def build_material(asset, displacement=False):
-    """A new (not yet inserted) RS OpenPBR material from a PBR set. Colour maps
+def _apply_graph(doc, mat, desc):
+    """Insert mat into doc and build its graph. Since 2027 ApplyDescription raises
+    "Could not get document for graph" on a material that isn't in a document yet."""
+    doc.InsertMaterial(mat)
+    graph = mat.GetNodeMaterialReference().CreateEmptyGraph(NS)
+    try:
+        maxon.GraphDescription.ApplyDescription(graph, desc)
+    except Exception:
+        mat.Remove()
+        raise
+    return graph
+
+
+def build_material(doc, asset, displacement=False):
+    """A new RS OpenPBR material from a PBR set, inserted into doc. Colour maps
     get a Color Correct, grey maps a gradient Ramp, and one UV Context Projection
     on the output drives the tiling of every texture."""
     ch = asset[5] or {}
@@ -818,8 +831,7 @@ def build_material(asset, displacement=False):
 
     mat = c4d.BaseMaterial(c4d.Mmaterial)
     mat.SetName(asset[2])
-    graph = mat.GetNodeMaterialReference().CreateEmptyGraph(NS)
-    maxon.GraphDescription.ApplyDescription(graph, desc)
+    graph = _apply_graph(doc, mat, desc)
     if "gloss" in ch and "rough" not in ch:                  # glossiness map: flip it in the ramp
         with graph.BeginTransaction() as t:
             for n in _nodes(graph, RSN + "rsramp"):
@@ -867,8 +879,7 @@ def get_material(doc, asset, new=False):
     mat = None if new else find_material(doc, asset[1])
     if mat:
         return mat, False
-    mat = build_material(asset, CONFIG.data.get("displacement", False))
-    doc.InsertMaterial(mat)
+    mat = build_material(doc, asset, CONFIG.data.get("displacement", False))
     doc.AddUndo(c4d.UNDOTYPE_NEW, mat)
     return mat, True
 
@@ -895,13 +906,11 @@ def texture_material(doc, path, name):
     """An OpenPBR material with the (imperfection) image driving roughness through a ramp."""
     mat = c4d.BaseMaterial(c4d.Mmaterial)
     mat.SetName(name)
-    graph = mat.GetNodeMaterialReference().CreateEmptyGraph(NS)
-    maxon.GraphDescription.ApplyDescription(graph, {
+    _apply_graph(doc, mat, {
         "$type": "Output", "UV Context": {"$type": "UV Context Projection"},
         "Surface": {"$type": "OpenPBR Material", "Specular/Roughness": _ramp(path)}})
     mat.GetDataInstance().SetString(MARK, path)
     doc.StartUndo()
-    doc.InsertMaterial(mat)
     doc.AddUndo(c4d.UNDOTYPE_NEW, mat)
     doc.SetActiveMaterial(mat, c4d.SELECTION_NEW)
     objs = [o for o in doc.GetActiveObjects(c4d.GETACTIVEOBJECTFLAGS_CHILDREN) if o.GetType() != RS_LIGHT]
@@ -1286,7 +1295,7 @@ class Panel(gui.GeDialog):
         self.GroupEnd()
 
         self.ScrollGroupBegin(G_SCROLL, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT,
-                              c4d.SCROLLGROUP_VERT | c4d.SCROLLGROUP_AUTOVERT, 0, 220)
+                              c4d.SCROLLGROUP_VERT | c4d.SCROLLGROUP_AUTOVERT, 0, 60)
         self.AddUserArea(UA_GRID, c4d.BFH_SCALEFIT | c4d.BFV_TOP)
         self.AttachUserArea(self.grid, UA_GRID)
         self.GroupEnd()

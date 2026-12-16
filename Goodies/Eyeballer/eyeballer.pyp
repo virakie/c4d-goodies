@@ -43,7 +43,7 @@ IPR_START, RS_RENDERVIEW = 1040206, 1038666            # Redshift "Start RenderV
 PLUGIN_ID = 1066610                                    # local id, kept from v1 so docked layouts still restore
 
 # --- gadget ids
-G_TOP, G_ADJ, G_VIEW, G_SCOPES, G_SCOPEBAR, G_SCOPEUA = 1000, 1001, 1002, 1003, 1004, 1005
+G_TOP, G_ADJ, G_VIEW, G_SCOPES, G_SCOPEBAR, G_SCOPEUA, G_BODY = 1000, 1001, 1002, 1003, 1004, 1005, 1006
 CB_SOURCE, CB_VIEW, CK_REF, TX_STATUS, TX_HINT = 1100, 1101, 1102, 1103, 1104
 CB_SCOPECOUNT, CB_SLOT0 = 1200, 1210                   # 1210..1213
 SL = {1300: ("notan_lo", "Shadow level", 0.18), 1301: ("notan_hi", "Highlight level", 0.55),
@@ -173,7 +173,7 @@ class ImageArea(gui.GeUserArea):
         self.Redraw()
 
     def GetMinSize(self):
-        return (240, 160) if self.is_view else (240, self.panel.scope_height())
+        return (240, 60) if self.is_view else (240, self.panel.scope_height())
 
     def Sized(self, w, h):
         self.panel.send_size()
@@ -309,12 +309,19 @@ class Panel(gui.GeDialog):
             self.AddStaticText(TX_STATUS, c4d.BFH_SCALEFIT, name="")
             self.GroupEnd()
         self.AddStaticText(TX_HINT, c4d.BFH_SCALEFIT, name="")
-        if self.GroupBegin(G_ADJ, c4d.BFH_SCALEFIT, 4, 0):
+        # Everything below the top bar scrolls, so the docked panel never pins
+        # its tab group's height: when it's short, a scrollbar appears instead.
+        self.ScrollGroupBegin(G_BODY, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT,
+                              c4d.SCROLLGROUP_VERT | c4d.SCROLLGROUP_AUTOVERT, 0, 40)
+        if self.GroupBegin(0, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 1, 0):
+            if self.GroupBegin(G_ADJ, c4d.BFH_SCALEFIT, 4, 0):
+                self.GroupEnd()
+            self.AddUserArea(G_VIEW, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 320, 60)
+            self.AttachUserArea(self.view, G_VIEW)
+            if self.GroupBegin(G_SCOPES, c4d.BFH_SCALEFIT, 1, 0):
+                self.GroupEnd()
             self.GroupEnd()
-        self.AddUserArea(G_VIEW, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 320, 200)
-        self.AttachUserArea(self.view, G_VIEW)
-        if self.GroupBegin(G_SCOPES, c4d.BFH_SCALEFIT, 1, 0):
-            self.GroupEnd()
+        self.GroupEnd()
         return True
 
     def build_adjustments(self, params=None):
