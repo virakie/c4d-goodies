@@ -30,6 +30,9 @@ MAT_EMISSION   = "com.redshift3d.redshift4c4d.nodes.core.material.emission_color
 MAT_EMIS_W     = "com.redshift3d.redshift4c4d.nodes.core.material.emission_weight"
 MAT_REFL_W     = "com.redshift3d.redshift4c4d.nodes.core.material.refl_weight"
 MAT_REFL_ROUGH = "com.redshift3d.redshift4c4d.nodes.core.material.refl_roughness"
+MAT_DIFF_W     = "com.redshift3d.redshift4c4d.nodes.core.material.diffuse_weight"
+MAT_OPACITY    = "com.redshift3d.redshift4c4d.nodes.core.material.opacity_color"
+RS_SPLITTER    = "com.redshift3d.redshift4c4d.nodes.core.rscolorsplitter"
 MAT_OUT        = "com.redshift3d.redshift4c4d.nodes.core.material.outcolor"
 OUTPUT_SURFACE = "com.redshift3d.redshift4c4d.node.output.surface"
 
@@ -162,6 +165,13 @@ def get_image_size(path):
     return bmp.GetBw(), bmp.GetBh()
 
 
+def has_alpha(path):
+    bmp = c4d.bitmaps.BaseBitmap()
+    ok = bmp.InitWith(path)
+    ok = ok[0] if isinstance(ok, tuple) else ok
+    return ok == c4d.IMAGERESULT_OK and bmp.GetInternalChannel() is not None
+
+
 def basename(path):
     name = path.replace("\\", "/").split("/")[-1]
     return name.rsplit(".", 1)[0] if "." in name else name
@@ -208,7 +218,7 @@ def make_redshift_material(doc, name, tex_path):
                 "com.redshift3d.redshift4c4d.nodes.core.texturesampler.tex0")
             pp = tex0.FindChild("path")
             if not pp.IsNullValue():
-                pp.SetDefaultValue(maxon.Url(tex_path))
+                pp.SetPortValue(maxon.Url(tex_path))
 
             # Output node
             out_nodes = maxon.GraphModelHelper.FindNodesByAssetId(
@@ -227,8 +237,15 @@ def make_redshift_material(doc, name, tex_path):
             if not tex_out.IsNullValue() and not e.IsNullValue():
                 tex_out.Connect(e)
 
-            # No reflection, emission at full strength (a flat, unlit-looking card)
-            for pid, val in ((MAT_REFL_W, 0.0), (MAT_REFL_ROUGH, 0.0), (MAT_EMIS_W, 1.0)):
+            # Transparent image -> cut-out plane
+            if has_alpha(tex_path):
+                sp = g.AddChild(maxon.Id(), maxon.Id(RS_SPLITTER), maxon.DataDictionary())
+                tex_out.Connect(sp.GetInputs().FindChild(RS_SPLITTER + ".input"))
+                sp.GetOutputs().FindChild(RS_SPLITTER + ".outa").Connect(rs_node.GetInputs().FindChild(MAT_OPACITY))
+
+            # No reflection and no diffuse, emission at full strength: the card shows the image's own
+            # colours. With diffuse on as well, every light in the scene was added on top of them.
+            for pid, val in ((MAT_DIFF_W, 0.0), (MAT_REFL_W, 0.0), (MAT_REFL_ROUGH, 0.0), (MAT_EMIS_W, 1.0)):
                 set_float(rs_node.GetInputs().FindChild(pid), val)
 
             # RS Material -> Output

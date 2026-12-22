@@ -290,22 +290,6 @@ def _key_down(key):
     return False
 
 
-_trace = []
-
-
-def _debug(*parts):
-    """First few hundred dialog events of a session, to diagnose key
-    handling from outside (goodies_renamer/popup_debug.log)."""
-    if len(_trace) >= 300:
-        return
-    _trace.append(" ".join(str(p) for p in parts))
-    try:
-        with open(os.path.join(prefs_dir(), "popup_debug.log"), "a", encoding="utf-8") as fh:
-            fh.write(_trace[-1] + "\n")
-    except Exception:
-        pass
-
-
 class Popup(gui.GeDialog):
     """Enter/Esc are polled, not received: the edit field swallows them and
     they never reach the dialog's Message (tested 2026-09-26). A key counts
@@ -354,10 +338,8 @@ class Popup(gui.GeDialog):
         if self.done:
             return
         if self._edge(c4d.KEY_ENTER):
-            _debug("timer: enter")
             self._commit()
         elif self._edge(c4d.KEY_ESC):
-            _debug("timer: esc")
             self._cancel()
 
     def _cancel(self):
@@ -390,7 +372,6 @@ class Popup(gui.GeDialog):
             self.in_menu = False
 
     def Command(self, cid, msg):
-        _debug("command", cid)
         if cid == E_NAME and _key_down(c4d.KEY_ENTER):
             self._commit()                        # Enter delivered as the field's commit
             return True
@@ -430,8 +411,6 @@ class Popup(gui.GeDialog):
 
     def Message(self, msg, result):
         mid = msg.GetId()
-        if mid in (c4d.BFM_GOTFOCUS, c4d.BFM_LOSTFOCUS, c4d.BFM_INPUT):
-            _debug("message", mid, msg.GetInt32(c4d.BFM_INPUT_CHANNEL) if mid == c4d.BFM_INPUT else "")
         if mid == c4d.BFM_GOTFOCUS:
             self.had_focus = True
         elif mid == c4d.BFM_LOSTFOCUS and self.had_focus and not self.in_menu and not self.done:

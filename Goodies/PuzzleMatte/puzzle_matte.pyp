@@ -236,7 +236,7 @@ def build(doc, rows, mode=PER_OBJECT, output=DIRECT):
         t.GetDataInstance().SetBool(MARK_MANAGED, True)
         t[ID_OVERRIDE] = True
         t[ID_VALUE] = oid
-    doc.EndUndo()
+    doc.AddUndo(c4d.UNDOTYPE_CHANGE, doc.GetActiveRenderData())      # the AOVs live in its Redshift settings
 
     # 4. AOVs - ours replaced, everyone else's kept
     aovs = [a for a in c4d.redshift.RendererGetAOVs(vp)
@@ -269,6 +269,7 @@ def build(doc, rows, mode=PER_OBJECT, output=DIRECT):
         aov.SetParameter(c4d.REDSHIFT_AOV_PUZZLE_MATTE_BLUE_ID, ch[2])
         aovs.append(aov)
     c4d.redshift.RendererSetAOVs(vp, aovs)
+    doc.EndUndo()
     c4d.EventAdd()
 
     mattes = (len(rows) + size - 1) // size
@@ -412,6 +413,7 @@ class Rows(gui.TreeViewFunctions):
 class Panel(gui.GeDialog):
 
     def __init__(self):
+        self.stale = False
         self.rows, self.selected, self.conflicts = [], [], {}
         self.mode = PER_OBJECT
         self.output = DIRECT
@@ -550,10 +552,23 @@ class Panel(gui.GeDialog):
             _log_error("Command")
         return True
 
+    def Timer(self, msg):
+        if self.stale and self.IsVisible():
+            self.stale = False
+            self.SetTimer(0)
+            try:
+                self._sync()
+            except Exception:
+                _log_error("Timer")
+
     def CoreMessage(self, id, msg):
         if id == c4d.EVMSG_CHANGE:
             try:
-                self._sync()
+                if self.IsVisible():
+                    self._sync()
+                elif not self.stale:                 # hidden tab: catch up when it is shown again
+                    self.stale = True
+                    self.SetTimer(300)
             except Exception:
                 _log_error("CoreMessage")
         return gui.GeDialog.CoreMessage(self, id, msg)

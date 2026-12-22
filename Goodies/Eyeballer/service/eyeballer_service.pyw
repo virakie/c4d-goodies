@@ -7,13 +7,13 @@ reference compare, hover / pinned probes and the match scope, and publishes one 
 the scope strip below - plus a header to shared memory.
 
 UDP commands on 127.0.0.1:47819:
-  ping | size W VIEW_H SCOPE_H | mode N | ref toggle|paste|clear | ref load <path>
+  ping | size W VIEW_H SCOPE_H | mode N | ref toggle|paste|snap|clear | ref load <path> | show 0|1 (panel visible)
   source auto|viewport|renderview|area | pick | trim reset
   hover X Y | hover off | pin X Y | unpin X Y | pins clear
   scopes N (0 = off, 1-4 slots) | slot I NAME | param <name> <value> | quit
 Test by hand:  python eyeballer_service.pyw --selftest out.png [--source=viewport] [--mode=N] [--ref=img] [--scopes=3]
 """
-import ctypes, importlib.util, json, math, mmap, os, socket, struct, sys, time
+import ctypes, importlib.util, json, math, mmap, os, socket, struct, sys, time, zlib
 import tkinter as tk
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
@@ -30,6 +30,7 @@ SHM_NAME, SHM_SIZE, HDR = "EyeballerFrame", 40 * 1024 * 1024, 4096
 MAGIC = b"BDM3"
 CFG = os.path.join(os.environ["APPDATA"], "Eyeballer", "panel.json")
 KEEPALIVE_S = 10
+REF_FILE = os.path.join(os.path.dirname(CFG), "reference.png")          # pasted / snapped references, so they survive a restart
 SOURCES = ["auto", "viewport", "renderview", "octane", "area"]
 RESOLVED = ["viewport", "renderview", "octane", "area"]
 STATE_OK, STATE_NO_VIEWPORT, STATE_NO_RV, STATE_NO_AREA, STATE_PAUSED, STATE_NO_OCTANE = 0, 1, 2, 3, 4, 5
@@ -352,12 +353,15 @@ class Service:
         self.grab, self.cap = bm.Grabber(), Capturer()
         self.crops, self.live, self.auto_choice, self.auto_t = {}, {}, "viewport", 0.0
         self.ref = None; self.ref_cache = {}; self.show_ref = True
-        if self.cfg.get("ref") and os.path.exists(self.cfg["ref"]): self.set_ref(Image.open(self.cfg["ref"]), self.cfg["ref"])
+        self.msg = ""; self.raw = None; self.raw_sig = None; self.changed_t = 0.0; self.shown = True
+        if self.cfg.get("ref") and os.path.exists(self.cfg["ref"]):
+            try: self.set_ref(Image.open(self.cfg["ref"]), self.cfg["ref"])
+            except Exception as e: self.msg = "Reference could not be opened: %s" % e
         self.size = (960, 540, 220); self.last_ping = time.time(); self.bg = (30, 30, 33)
         self.hwnd, self.hwnd_t = {}, {}
-        self.msg = ""; self.fps = 0.0; self.resolved = "viewport"; self.state = STATE_OK
+        self.fps = 0.0; self.resolved = "viewport"; self.state = STATE_OK
         self.hover = None; self.view_rect = (0, 0, 0, 0); self.src_small = None
-        self.last_sig = None; self.dirty = True; self.idle = False; self.match_cache = (None, 0.0)
+        self.dirty = True; self.idle = False; self.match_cache = (None, 0.0)
         self.shm = mmap.mmap(-1, SHM_SIZE, tagname=SHM_NAME + ("_test" if selftest else ""))
         self.seq = struct.unpack_from("<I", self.shm, 4)[0] & ~1 if self.shm[:4] == MAGIC else 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -365,9 +369,14 @@ class Service:
         self.root = tk.Tk(); self.root.withdraw()                                # only for the pick overlay
 
     def save(self):
-        os.makedirs(os.path.dirname(CFG), exist_ok=True); json.dump(self.cfg, open(CFG, "w"))
+        if self.selftest: return
+        os.makedirs(os.path.dirname(CFG), exist_ok=True)
+        with open(CFG + ".tmp", "w") as f: json.dump(self.cfg, f)
+        os.replace(CFG + ".tmp", CFG)                             # never a half-written settings file
 
     def set_ref(self, im, path=None):
+        if path is None and not self.selftest:                    # pasted or snapped: keep a copy
+            os.makedirs(os.path.dirname(REF_FILE), exist_ok=True); im = im.convert("RGB"); im.save(REF_FILE); path = REF_FILE
         self.ref = np.asarray(im.convert("RGB"), np.uint8); self.ref_cache = {}; self.show_ref = True; self.cfg["ref"] = path
 
     # ---- modes: Light & Shadow / Exposure Zones / Accent Colours are live-adjustable, the rest are LUT tables
@@ -407,9 +416,12 @@ class Service:
     # ---- commands
     def command(self, text):
         p = text.strip().split(" ", 2); c = p[0]
-        quiet = c in ("ping", "hover", "size", "bg")
-        if not quiet: self.dirty = True
+        quiet = c in ("ping", "hover", "size", "bg", "show")
+        if not quiet: self.dirty = True; self.msg = ""
         if c == "ping": pass
+        elif c == "show":                                       # hidden tab: stop capturing until it is back
+            on = p[1] != "0"
+            if on != self.shown: self.shown = on; self.dirty = True
         elif c == "size":
             v = text.split()[1:]
             s = (max(64, int(v[0])), max(32, int(v[1])), max(0, int(v[2])) if len(v) > 2 else 0)
@@ -428,8 +440,11 @@ class Service:
             elif sub == "paste":
                 clip = ImageGrab.grabclipboard()
                 if isinstance(clip, list) and clip: clip = Image.open(clip[0])
-                if isinstance(clip, Image.Image): self.set_ref(clip); self.msg = ""
+                if isinstance(clip, Image.Image): self.set_ref(clip)
                 else: self.msg = "Clipboard has no image"
+            elif sub == "snap":                                 # the frame on show now becomes the reference: before / after
+                if self.raw is not None: self.set_ref(Image.fromarray(self.raw)); self.msg = "Snapshot is now the reference"
+                else: self.msg = "Nothing to snapshot yet"
         elif c == "source" and len(p) > 1 and p[1] in SOURCES: self.cfg["source"] = p[1]; self.cfg["pins"] = []
         elif c == "trim":
             self.cfg["trim"].pop(self.resolved, None); self.cfg["dock"].pop(self.resolved, None); self.crops.pop(self.resolved, None)
@@ -440,6 +455,7 @@ class Service:
         elif c in ("pin", "unpin") and len(p) == 3:
             uv = self.panel_to_uv(int(p[1]), int(p[2]))
             if uv and c == "pin" and len(self.cfg["pins"]) < 4: self.cfg["pins"].append(list(uv))
+            elif uv and c == "pin": self.msg = "4 probes is the limit - right-click one to remove it"
             elif uv and c == "unpin" and self.cfg["pins"]:
                 vw, vh = self.view_rect[2], self.view_rect[3]
                 d = [math.hypot((u - uv[0]) * vw, (v - uv[1]) * vh) for u, v in self.cfg["pins"]]
@@ -453,7 +469,6 @@ class Service:
         elif c == "ui" and len(p) == 3 and p[1] in DEFAULTS["ui"]:
             self.cfg.setdefault("ui", dict(DEFAULTS["ui"]))[p[1]] = type(DEFAULTS["ui"][p[1]])(int(float(p[2])))
         elif c == "quit": self.save(); raise SystemExit
-        self.last_ping = time.time()
         if not quiet: self.save()
 
     def panel_to_uv(self, x, y):
@@ -575,10 +590,9 @@ class Service:
         return np.ascontiguousarray(full[y0:y1, x0:x1])
 
     # ---- frame
-    def compose(self):
+    def compose(self, raw):
         W, VH, SH = self.size
         out = Image.new("RGB", (W, VH + SH), self.bg); d = ImageDraw.Draw(out)
-        raw = self.capture()
         if raw is None: self.view_rect = (0, 0, 0, 0); return out
         self.state = STATE_OK
         h, w = raw.shape[:2]
@@ -686,24 +700,39 @@ class Service:
 
     def tick(self):
         t0 = time.time()
-        try:
-            while True:
-                data, _ = self.sock.recvfrom(4096); self.command(data.decode("utf-8", "replace"))
-        except BlockingIOError: pass
-        except SystemExit: self.root.destroy(); return
+        while True:
+            try: data, _ = self.sock.recvfrom(4096)
+            except BlockingIOError: break
+            except OSError: continue                              # a sender went away: nothing to read
+            self.last_ping = time.time()
+            try: self.command(data.decode("utf-8", "replace"))
+            except SystemExit: self.root.destroy(); return
+            except Exception as e:                                # one bad command or image must not stop the engine
+                import traceback; self.msg = "Error: %s" % e; self.dirty = True; traceback.print_exc()
         if not self.selftest and time.time() - self.last_ping > KEEPALIVE_S:
             self.save(); self.root.destroy(); return
+        if not self.shown:                                        # hidden tab: no capture, no work
+            self.root.after(200, self.tick); return
         mains = c4d_main()
         if mains and all(win32gui.IsIconic(h) for h in mains) and not self.selftest:
-            self.state = STATE_PAUSED; self.idle = True
-            self.publish(Image.new("RGB", (self.size[0], self.size[1] + self.size[2]), (30, 30, 33)))
+            if self.state != STATE_PAUSED or self.dirty:
+                self.state = STATE_PAUSED; self.idle = True; self.dirty = False
+                self.publish(Image.new("RGB", (self.size[0], self.size[1] + self.size[2]), self.bg))
             self.root.after(300, self.tick); return
         try:
-            img = self.compose()
-            sig = int(self.src_small[::4, ::4].astype(np.int32).sum()) if self.src_small is not None and self.state == STATE_OK else None
-            self.idle = sig is not None and sig == self.last_sig and not self.dirty
-            if not self.idle or self.state != STATE_OK: self.publish(img)
-            self.last_sig, self.dirty = sig, False
+            before = self.state
+            raw = self.capture()
+            if raw is None: sig = ("no image", self.state)
+            else:
+                self.state = STATE_OK
+                sig = (raw.shape, zlib.crc32(raw), self.resolved)
+            if sig != self.raw_sig or self.dirty or self.state != before: self.changed_t = t0
+            # Everything after the capture is skipped while the image stands still. The 0.3 s tail lets
+            # the match scope, which refreshes 4x a second, settle on the final frame.
+            self.idle = t0 - self.changed_t > 0.3 and not self.selftest
+            self.raw, self.raw_sig, self.dirty = raw, sig, False
+            if not self.idle:
+                img = self.compose(raw); self.publish(img)
             if self.selftest:
                 self.selftest["n"] = self.selftest.get("n", 0) + 1
                 if self.selftest["n"] >= 25:
@@ -712,11 +741,14 @@ class Service:
                     self.root.destroy(); return
         except Exception as e:
             import traceback; self.msg = "Error: %s" % e; traceback.print_exc()
+            self.idle = True                                      # try again calmly, not 30 times a second
         dt = time.time() - t0
         if not self.idle: self.fps = (1 / max(dt, 1e-3)) if self.fps == 0 else self.fps * 0.9 + 0.1 / max(dt, 1e-3)
         frame_ms = 1000 // max(5, int(self.cfg["max_fps"]))
-        # an unchanged image is only re-checked, never re-published; a progressive render changes every pass
-        self.root.after(60 if self.idle else max(5, frame_ms - int(dt * 1000)), self.tick)
+        # Another app in front: the capture goes through PrintWindow, which makes Cinema 4D repaint its panels. 10 fps is plenty, 4 while nothing changes.
+        if not self.selftest and self.resolved != "area" and not c4d_is_foreground(): frame_ms = max(frame_ms, 250 if self.idle else 100)
+        wait = 200 if self.state != STATE_OK else max(60, frame_ms) if self.idle else frame_ms
+        self.root.after(max(5, wait - int(dt * 1000)), self.tick)
 
 if __name__ == "__main__":
     st = None

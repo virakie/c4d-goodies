@@ -1,5 +1,17 @@
 # Change Log
 
+**1.5.0** _(23.12.2026)_
+- Library: search covers the whole category, a Recent collection, click the star to favourite, full name on hover, Ctrl+wheel resizes thumbnails. **Folders...** can also remove a folder from the library.
+- Library: offers to switch the scene to Redshift when it isn't the render engine. An unplugged drive no longer empties the library.
+- Library: smoother scrolling, going back to a collection is instant, and nothing runs while the panel is a hidden tab.
+- Eyeballer: **Snapshot** (or S) freezes the current frame as the reference for before / after. Drop an image on the panel to use it as the reference. Pasted references survive a restart.
+- Eyeballer: stops capturing while its tab is hidden, and only recalculates when the image changes. One unreadable image can no longer freeze the panel.
+- Render Regions: the frame is only drawn in views that look through the render camera. Esc cancels Frame Range.
+- PuzzleMatte: Build is one undo step, AOVs included.
+- Image As Plane: colours match the image instead of being brightened by lights, and transparent images become cut-outs (Redshift).
+- Localize Textures: a second run no longer overwrites the backup of the original scene.
+- Removed Timelapse.
+
 **1.4.1** _(16.12.2026)_
 - Library: materials build again in Cinema 4D 2027, which refused to set up a material before it was in the scene.
 - Ease: more exact key timing, clearer messages when a curve or selection can't be used, locked layers are skipped, and it asks before replacing or deleting a preset.

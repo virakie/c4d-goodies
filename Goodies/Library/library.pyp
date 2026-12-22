@@ -150,11 +150,14 @@ FOLDER_KINDS = [(IMPERF, ("imperfection", "grunge", "scratch", "smudge", "dust",
 THUMB_W = 320
 SIZE_MIN, SIZE_MAX, SIZE_DEFAULT = 80, 320, 150
 PAD, GAP, LABEL_H = 6, 8, 16
+STAR = 18                        # favourite star in a thumbnail's corner
 LABEL_W = 100
 BITMAP_CACHE = 300
 WORKERS = 3
 CREATE_NO_WINDOW = 0x08000000
-FAVORITES, ALL = "*favorites*", "*all*"
+FAVORITES, RECENT, ALL = "*favorites*", "*recent*", "*all*"
+RECENT_MAX = 200                 # remembered over all kinds
+QUEUE_MAX = 80                   # thumbnails waiting: about what a big panel shows at once
 WHITE = c4d.Vector(1.0)
 ROT_STEP = math.radians(1.0)
 
@@ -172,6 +175,7 @@ G_MAIN = 4030
 
 P = c4d.FIRST_POPUP_ID
 M_APPLY, M_NEW, M_FAV, M_UNFAV, M_EXPLORER = P, P + 1, P + 2, P + 3, P + 4
+M_ADD, M_ROOT0 = P + 30, P + 40              # "Folders" menu: add, then one per folder to remove
 M_AUTO, M_KIND0 = P + 10, P + 11            # "This folder is" submenu: Auto, then one per sortable kind
 SORTABLE = [HDRI, IMPERF, LIGHTMAP, GOBO, BOKEH]
 
@@ -202,6 +206,12 @@ def _norm(p):
     return os.path.normcase(os.path.normpath(p))
 
 
+def _inside(path, root):
+    """path is root or below it (F:\\Assets2 is not inside F:\\Assets)."""
+    p, r = _norm(path), _norm(root).rstrip("\\/")
+    return p == r or p.startswith(r + os.sep)
+
+
 def _atomic_json(path, data, indent=1):
     try:
         tmp = path + ".tmp"
@@ -221,7 +231,7 @@ def _url(path):
 class Config(object):
     def __init__(self):
         self.path = os.path.join(prefs_dir(), "config.json")
-        self.data = {"roots": [], "kind": MATERIAL, "collection": {}, "favorites": [],
+        self.data = {"roots": [], "kind": MATERIAL, "collection": {}, "favorites": [], "recent": [],
                      "size": SIZE_DEFAULT, "ffmpeg": "", "displacement": False, "imperfection": 0.6,
                      "folder_kinds": {}}          # folder -> kind for its single images (and below it)
         self._migrate_hdri()
@@ -257,9 +267,22 @@ class Config(object):
     def save(self):
         _atomic_json(self.path, self.data)
 
+    def favorites(self):
+        """Normalised favourites as a set (asked for every cell on every redraw)."""
+        favs = self.data["favorites"]
+        key = (id(favs), len(favs))
+        if getattr(self, "_fav_key", None) != key:
+            self._fav_key, self._fav_set = key, set(_norm(f) for f in favs)
+        return self._fav_set
+
     def is_favorite(self, aid):
+        return _norm(aid) in self.favorites()
+
+    def add_recent(self, aid):
         n = _norm(aid)
-        return any(_norm(f) == n for f in self.data["favorites"])
+        rest = [r for r in self.data.get("recent", []) if _norm(r) != n]
+        self.data["recent"] = ([aid] + rest)[:RECENT_MAX]
+        self.save()
 
     def set_favorite(self, aid, on):
         n = _norm(aid)
@@ -267,6 +290,7 @@ class Config(object):
         if on:
             favs.append(aid)
         self.data["favorites"] = favs
+        self._fav_key = None
         self.save()
 
 
@@ -476,6 +500,8 @@ def scan(roots, cached, full=False):
     dirs = {}
     for root in roots:
         if not os.path.isdir(root):
+            # drive unplugged or asleep: keep what was indexed instead of forgetting it all
+            dirs.update((f, r) for f, r in cached.get("dirs", {}).items() if _inside(f, root))
             continue
         stack = [(root, 0)]
         while stack:
@@ -573,7 +599,7 @@ class Library(object):
                         key=lambda x: -len(x[0]))       # deepest setting wins
         kinds, by_id = {}, {}
         for folder, rec in self.index.get("dirs", {}).items():
-            root = next((r for r in roots if _norm(folder).startswith(_norm(r))), None)
+            root = next((r for r in roots if _inside(folder, r)), None)
             if root is None:
                 continue
             nf = _norm(folder)
@@ -662,6 +688,21 @@ def _rs_active(doc):
     return rd is not None and rd[c4d.RDATA_RENDERENGINE] == RS_RENDERER
 
 
+def _need_rs(doc):
+    """True when Redshift renders this scene; otherwise offer to switch to it."""
+    if _rs_active(doc):
+        return True
+    if not gui.QuestionDialog("This scene doesn't render with Redshift yet.\nSwitch it to Redshift?"):
+        return False
+    rd = doc.GetActiveRenderData()
+    doc.StartUndo()
+    doc.AddUndo(c4d.UNDOTYPE_CHANGE, rd)
+    rd[c4d.RDATA_RENDERENGINE] = RS_RENDERER
+    doc.EndUndo()
+    c4d.EventAdd()
+    return _rs_active(doc)
+
+
 def _walk(doc):
     op = doc.GetFirstObject()
     guard = 0
@@ -682,8 +723,8 @@ def find_domes(doc):
     return [op for op in _walk(doc) if op.GetType() == RS_LIGHT and op.GetDataInstance().GetBool(MARK_DOME)]
 
 
-def find_dome(doc):
-    domes = find_domes(doc)
+def find_dome(doc, domes=None):
+    domes = find_domes(doc) if domes is None else domes
     for d in domes:
         if d.GetBit(c4d.BIT_ACTIVE):
             return d
@@ -906,17 +947,19 @@ def texture_material(doc, path, name):
     """An OpenPBR material with the (imperfection) image driving roughness through a ramp."""
     mat = c4d.BaseMaterial(c4d.Mmaterial)
     mat.SetName(name)
-    _apply_graph(doc, mat, {
-        "$type": "Output", "UV Context": {"$type": "UV Context Projection"},
-        "Surface": {"$type": "OpenPBR Material", "Specular/Roughness": _ramp(path)}})
-    mat.GetDataInstance().SetString(MARK, path)
-    doc.StartUndo()
-    doc.AddUndo(c4d.UNDOTYPE_NEW, mat)
-    doc.SetActiveMaterial(mat, c4d.SELECTION_NEW)
     objs = [o for o in doc.GetActiveObjects(c4d.GETACTIVEOBJECTFLAGS_CHILDREN) if o.GetType() != RS_LIGHT]
-    if objs:
-        assign(doc, mat, objs)
-    doc.EndUndo()
+    doc.StartUndo()
+    try:
+        _apply_graph(doc, mat, {
+            "$type": "Output", "UV Context": {"$type": "UV Context Projection"},
+            "Surface": {"$type": "OpenPBR Material", "Specular/Roughness": _ramp(path)}})
+        mat.GetDataInstance().SetString(MARK, path)
+        doc.AddUndo(c4d.UNDOTYPE_NEW, mat)
+        doc.SetActiveMaterial(mat, c4d.SELECTION_NEW)
+        if objs:
+            assign(doc, mat, objs)
+    finally:
+        doc.EndUndo()
     c4d.EventAdd()
     return "New material: %s" % name
 
@@ -1104,12 +1147,24 @@ def apply_bokeh(doc, path):
 
 # ═════════════════════════════════════════════════════════════ grid
 
+def _ours(pt):
+    """The window under a screen point belongs to Cinema 4D (not an app lying over it)."""
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [ctypes.wintypes.POINT]
+    user32.WindowFromPoint.restype = ctypes.wintypes.HWND
+    pid = ctypes.wintypes.DWORD()
+    user32.GetWindowThreadProcessId(ctypes.wintypes.HWND(user32.WindowFromPoint(pt)), ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
 class Grid(gui.GeUserArea):
     """Cells stretch so a row always fills the width exactly."""
 
     def __init__(self, panel):
         self.p = panel
         self.width = 400
+        self.names = {}                  # (name, width) -> the text that fits
+        self.hover = -1                  # cell under the mouse
 
     def layout(self):
         target = CONFIG.data.get("size", SIZE_DEFAULT)
@@ -1119,6 +1174,26 @@ class Grid(gui.GeUserArea):
         draw_w = max(20, cell_w - GAP)
         draw_h = draw_w // 2 if self.p.kind == HDRI else draw_w
         return cols, cell_w, draw_w, draw_h, draw_h + LABEL_H + GAP
+
+    def fit(self, name, width):
+        """name, cut with ... to fit the cell. Measured once per name and width."""
+        key = (name, width)
+        got = self.names.get(key)
+        if got is None:
+            got = name
+            if self.DrawGetTextWidth(name) > width:
+                lo, hi = 0, len(name)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if self.DrawGetTextWidth(name[:mid].rstrip() + "…") <= width:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                got = name[:lo].rstrip() + "…"
+            if len(self.names) > 6000:
+                self.names.clear()
+            self.names[key] = got
+        return got
 
     def GetMinSize(self):
         cols, _, _, _, cell_h = self.layout()
@@ -1138,13 +1213,15 @@ class Grid(gui.GeUserArea):
             if not self.p.items:
                 self.DrawSetTextCol(c4d.COLOR_TEXT_DISABLED, c4d.COLOR_TRANS)
                 if not CONFIG.data.get("roots"):
-                    empty = "Add your asset folders with + Folder"
+                    empty = "Add your asset folders with Folders..."
                 elif LIBRARY.busy() and not LIBRARY.scanned:
                     empty = "Scanning your folders..."
                 elif self.p.GetString(E_SEARCH).strip():
                     empty = "Nothing matches the search"
                 elif self.p.current == FAVORITES:
-                    empty = "No favourites here yet - right-click a thumbnail"
+                    empty = "No favourites here yet - click the star on a thumbnail"
+                elif self.p.current == RECENT:
+                    empty = "What you use shows up here"
                 else:
                     empty = "Nothing here"
                 self.DrawText(empty, PAD, PAD)
@@ -1152,6 +1229,7 @@ class Grid(gui.GeUserArea):
             cols, cell_w, draw_w, draw_h, cell_h = self.layout()
             first = max(0, (y1 // cell_h) * cols)
             last = min(len(self.p.items), ((y2 // cell_h) + 1) * cols)
+            favs = CONFIG.favorites()
             for i in range(first, last):
                 a = self.p.items[i]
                 x = PAD + (i % cols) * cell_w
@@ -1181,30 +1259,59 @@ class Grid(gui.GeUserArea):
                     self.DrawSetPen(WHITE)           # last one applied (lights, bokeh): where the arrows go on from
                     for k in range(2):
                         self.DrawFrame(x - 1 - k, y - 1 - k, x + draw_w + k, y + draw_h + k)
-                if CONFIG.is_favorite(a[1]):
-                    self.DrawSetPen(WHITE)
-                    self.DrawRectangle(x + draw_w - 12, y + 3, x + draw_w - 3, y + 12)
-                name = a[2]
-                guard = 0
-                while name and self.DrawGetTextWidth(name) > draw_w and guard < 200:
-                    name = name[:-2]
-                    guard += 1
+                if n in favs or i == self.hover:         # the star: click it to add / remove
+                    self.DrawSetPen(c4d.COLOR_BG)
+                    self.DrawRectangle(x + draw_w - STAR, y, x + draw_w, y + STAR)
+                    self.DrawSetTextCol(WHITE if n in favs else c4d.COLOR_TEXT_DISABLED, c4d.COLOR_TRANS)
+                    self.DrawText("★" if n in favs else "☆", x + draw_w - STAR + 3, y + 1)
                 self.DrawSetTextCol(c4d.COLOR_TEXT, c4d.COLOR_TRANS)
-                self.DrawText(name, x, y + draw_h + 2)
+                self.DrawText(self.fit(a[2], draw_w), x, y + draw_h + 2)
         except Exception:
             _log_error("DrawMsg")
 
+    def _cell(self, x, y):
+        """(index, on its star) for a point in the grid, or (-1, False)."""
+        cols, cell_w, draw_w, _, cell_h = self.layout()
+        c, r = (x - PAD) // cell_w, (y - PAD) // cell_h
+        i = r * cols + c
+        if not (0 <= c < cols and r >= 0 and 0 <= i < len(self.p.items)):
+            return -1, False
+        dx, dy = (x - PAD) - c * cell_w, (y - PAD) - r * cell_h
+        return i, draw_w - STAR <= dx < draw_w and dy < STAR
+
     def _hit(self, msg):
         loc = self.Global2Local()
-        x = msg.GetInt32(c4d.BFM_INPUT_X) + loc["x"]
-        y = msg.GetInt32(c4d.BFM_INPUT_Y) + loc["y"]
-        cols, cell_w, _, _, cell_h = self.layout()
-        c, r = (x - PAD) // cell_w, (y - PAD) // cell_h
-        if 0 <= c < cols and r >= 0:
-            i = r * cols + c
-            if 0 <= i < len(self.p.items):
-                return self.p.items[i]
-        return None
+        i, star = self._cell(msg.GetInt32(c4d.BFM_INPUT_X) + loc["x"], msg.GetInt32(c4d.BFM_INPUT_Y) + loc["y"])
+        return (self.p.items[i] if i >= 0 else None), star
+
+    def under_mouse(self):
+        """Index of the cell under the cursor, -1 outside this panel (or when something covers it)."""
+        pt = ctypes.wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+        if not _ours(pt):
+            return -1
+        o = self.Local2Screen()
+        return self._cell(pt.x - o["x"], pt.y - o["y"])[0]
+
+    def set_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            self.Redraw()
+
+    def Message(self, msg, result):
+        if msg.GetId() == c4d.BFM_GETCURSORINFO:
+            try:
+                i = self.under_mouse()
+                self.set_hover(i)
+                if i >= 0:
+                    a = self.p.items[i]
+                    result.SetId(c4d.BFM_GETCURSORINFO)
+                    result.SetInt32(c4d.RESULT_CURSOR, c4d.MOUSE_NORMAL)
+                    result.SetString(c4d.RESULT_BUBBLEHELP, "%s  -  %s" % (a[2], os.path.dirname(a[3]) or a[1]))
+                    return True
+            except Exception:
+                _log_error("hover")
+        return gui.GeUserArea.Message(self, msg, result)
 
     def _dragged(self, msg):
         """Mouse held and moved a few pixels: a drag, not a click."""
@@ -1234,8 +1341,11 @@ class Grid(gui.GeUserArea):
             ch = msg.GetInt32(c4d.BFM_INPUT_CHANNEL)
             if ch == c4d.BFM_INPUT_MOUSELEFT:
                 self.p.Activate(UA_GRID)                # keyboard focus: arrow keys step through the grid
-                a = self._hit(msg)
+                a, star = self._hit(msg)
                 if not a:
+                    return True
+                if star:
+                    self.p.toggle_favorite(a)
                     return True
                 shift = bool(msg.GetInt32(c4d.BFM_INPUT_QUALIFIER) & c4d.QSHIFT)
                 if a[0] == MATERIAL and self._dragged(msg):
@@ -1244,9 +1354,14 @@ class Grid(gui.GeUserArea):
                     self.p.apply(a, new=shift)
                 return True
             if ch == c4d.BFM_INPUT_MOUSERIGHT:
-                a = self._hit(msg)
+                a, _ = self._hit(msg)
                 if a:
                     self.p.context_menu(a)
+                return True
+            if ch == c4d.BFM_INPUT_MAGNIFY:              # Ctrl+wheel arrives as this
+                d = msg.GetFloat(c4d.BFM_INPUT_VALUE) or msg.GetInt32(c4d.BFM_INPUT_VALUE)
+                if d:
+                    self.p.zoom(1 if d > 0 else -1)
                 return True
             return False
         except Exception:
@@ -1276,6 +1391,7 @@ class Panel(gui.GeDialog):
         self.rdown = False               # right mouse button, for right-click reset
         self.cursor = ""                 # the item last applied: arrow keys go on from here
         self.scan_msg = ""
+        self.stale = False               # the scene changed while the panel was hidden
 
     # ------------------------------------------------------------ layout
 
@@ -1291,7 +1407,7 @@ class Panel(gui.GeDialog):
         self.AddEditText(E_SEARCH, c4d.BFH_RIGHT, 150, 0,
                          c4d.EDITTEXT_SEARCHLOOK | c4d.EDITTEXT_ENABLECLEARBUTTON)
         self.AddButton(B_REFRESH, c4d.BFH_RIGHT, 0, 0, "Refresh")
-        self.AddButton(B_ADDROOT, c4d.BFH_RIGHT, 0, 0, "+ Folder")
+        self.AddButton(B_ADDROOT, c4d.BFH_RIGHT, 0, 0, "Folders...")
         self.GroupEnd()
 
         self.ScrollGroupBegin(G_SCROLL, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT,
@@ -1375,6 +1491,7 @@ class Panel(gui.GeDialog):
         CONFIG.data["kind"] = kind
         if self.IsOpen():
             self._fill_kinds()
+            self._pull_scene()
 
     # ------------------------------------------------------------ library
 
@@ -1401,25 +1518,25 @@ class Panel(gui.GeDialog):
         v = LIBRARY.kinds.get(self.kind, {"cols": [], "items": {}})
         want = keep if keep is not None else CONFIG.data.get("collection", {}).get(self.kind, "")
         self.FreeChildren(CB_COLL)
-        self.choices = [FAVORITES, ALL] + [folder for _, folder in v["cols"]]
-        favs = sum(1 for f in CONFIG.data["favorites"] if (LIBRARY.by_id.get(_norm(f)) or [None])[0] == self.kind)
-        self.AddChild(CB_COLL, 0, "★ Favorites (%d)" % favs)
-        self.AddChild(CB_COLL, 1, "All (%d)" % LIBRARY.count(self.kind))
-        pick = {FAVORITES: 0, ALL: 1}.get(want)
+        self.choices = [FAVORITES, RECENT, ALL] + [folder for _, folder in v["cols"]]
+        self.AddChild(CB_COLL, 0, "★ Favorites (%d)" % len(self._items_for(FAVORITES)))
+        self.AddChild(CB_COLL, 1, "Recent (%d)" % len(self._items_for(RECENT)))
+        self.AddChild(CB_COLL, 2, "All (%d)" % LIBRARY.count(self.kind))
+        pick = {FAVORITES: 0, RECENT: 1, ALL: 2}.get(want)
         for i, (label, folder) in enumerate(v["cols"]):
-            self.AddChild(CB_COLL, i + 2, "%s (%d)" % (label, len(v["items"].get(folder, []))))
+            self.AddChild(CB_COLL, i + 3, "%s (%d)" % (label, len(v["items"].get(folder, []))))
             if folder == want:
-                pick = i + 2
+                pick = i + 3
         if pick is None:
-            pick = 1
+            pick = 2
         self.SetInt32(CB_COLL, pick)
         self._open(self.choices[pick])
 
     def _items_for(self, key):
         v = LIBRARY.kinds.get(self.kind)
-        if key == FAVORITES:
+        if key in (FAVORITES, RECENT):
             out = []
-            for f in CONFIG.data["favorites"]:
+            for f in CONFIG.data["favorites" if key == FAVORITES else "recent"]:
                 a = LIBRARY.by_id.get(_norm(f))
                 if a and a[0] == self.kind:
                     out.append(a)
@@ -1434,23 +1551,46 @@ class Panel(gui.GeDialog):
         self.current = key
         CONFIG.data.setdefault("collection", {})[self.kind] = key
         CONFIG.save()
-        self.bitmaps.clear()
-        self.queue = []
+        self.queue = []                                  # loaded bitmaps stay: going back is instant
         self.pending = set(s for _, s in self.running)
         self.all_items = self._items_for(key)
         self._filter()
         self._status()
 
     def _filter(self):
-        q = self.GetString(E_SEARCH).strip().lower()
-        if q:
-            words = q.split()
-            self.items = [a for a in self.all_items
-                          if all(w in (a[2] + " " + os.path.basename(a[3])).lower() for w in words)]
+        """The search covers the whole kind: hits in the open collection come first."""
+        words = self.GetString(E_SEARCH).lower().split()
+        if words:
+            def hit(a):
+                text = (a[2] + " " + os.path.basename(a[3])).lower()
+                return all(w in text for w in words)
+            self.items = [a for a in self.all_items if hit(a)]
+            if self.current != ALL:
+                have = set(a[1] for a in self.items)
+                self.items += [a for a in self._items_for(ALL) if a[1] not in have and hit(a)]
         else:
             self.items = list(self.all_items)
+        self.grid.hover = -1
         self.grid.LayoutChanged()
         self.grid.Redraw()
+
+    def zoom(self, d):
+        """Ctrl+wheel over the grid: thumbnail size."""
+        size = max(SIZE_MIN, min(SIZE_MAX, int(CONFIG.data.get("size", SIZE_DEFAULT)) + d * 20))
+        self.SetInt32(SL_SIZE, size, SIZE_MIN, SIZE_MAX, 10)
+        CONFIG.data["size"] = size
+        CONFIG.save()
+        self.grid.LayoutChanged()
+        self.grid.Redraw()
+
+    def toggle_favorite(self, a):
+        on = not CONFIG.is_favorite(a[1])
+        CONFIG.set_favorite(a[1], on)
+        if self.current == FAVORITES:
+            self._fill_combo(keep=self.current)
+        else:
+            self.grid.Redraw()
+        self._status("%s %s" % ("Added" if on else "Removed", a[2]))
 
     def _thumb_path(self, src):
         tp = self.tpaths.get(src)
@@ -1473,6 +1613,8 @@ class Panel(gui.GeDialog):
             if self.ffmpeg:
                 self.queue.append(src)
                 self.pending.add(src)
+                while len(self.queue) > QUEUE_MAX:       # scrolled past long ago: asked for again when shown
+                    self.pending.discard(self.queue.pop(0))
                 return None
             tp = src if src.lower().endswith((".jpg", ".jpeg", ".png")) else ""   # no ffmpeg: load small files as is
             try:
@@ -1491,7 +1633,14 @@ class Panel(gui.GeDialog):
 
     def Timer(self, msg):
         try:
-            self._poll_reset()
+            shown = self.IsVisible()
+            if shown:
+                self._poll_reset()
+                if self.grid.hover >= 0:
+                    self.grid.set_hover(self.grid.under_mouse())
+                if self.stale:                           # catch up with what changed while hidden
+                    self._pull_scene()
+                    self.grid.Redraw()
             new = LIBRARY.collect()
             if new is not None:
                 self.scan_msg = "%d new" % new if new else ""
@@ -1502,6 +1651,8 @@ class Panel(gui.GeDialog):
                 self.running.remove((proc, src))
                 self.pending.discard(src)
                 self.bitmaps.pop(src, None)
+                if not os.path.isfile(self._thumb_path(src)):
+                    self.bitmaps[src] = False            # unreadable file: don't try it again and again
             if not self.ffmpeg:
                 self.queue = []
                 self.pending = set()
@@ -1531,7 +1682,7 @@ class Panel(gui.GeDialog):
 
     def apply(self, a, new=False):
         doc = c4d.documents.GetActiveDocument()
-        if not _rs_active(doc):
+        if not _need_rs(doc):
             self._status("Library: Redshift isn't the render engine")
             return
         kind = a[0]
@@ -1551,6 +1702,7 @@ class Panel(gui.GeDialog):
                 msg = apply_lut(doc, a[3], self.GetFloat(SL_LUT), self.GetBool(CK_LOG))
             else:
                 msg = "Library: nothing to do with %s" % a[2]
+            CONFIG.add_recent(a[1])
         except Exception:
             _log_error("apply")
             msg = "Library: that failed - see goodies_library/errors.log"
@@ -1562,12 +1714,14 @@ class Panel(gui.GeDialog):
         """Build the material, then hand it to C4D's own drag: dropping on an
         object assigns it. A drag that lands nowhere is undone."""
         doc = c4d.documents.GetActiveDocument()
-        if not _rs_active(doc):
+        if not _need_rs(doc):
             self._status("Library: Redshift isn't the render engine")
             return
         doc.StartUndo()
-        mat, created = get_material(doc, a)
-        doc.EndUndo()
+        try:
+            mat, created = get_material(doc, a)
+        finally:
+            doc.EndUndo()
         c4d.EventAdd()
         ua.HandleMouseDrag(msg, c4d.DRAGTYPE_ATOMARRAY, [mat], 0)
         if created and not self._material_used(doc, mat):
@@ -1575,6 +1729,7 @@ class Panel(gui.GeDialog):
             c4d.EventAdd()
             self._status("Drop a material onto an object to assign it")
             return
+        CONFIG.add_recent(a[1])
         self._pull_scene()
         self.grid.Redraw()
         self._status("Material: %s" % a[2])
@@ -1626,14 +1781,13 @@ class Panel(gui.GeDialog):
         elif res == M_NEW:
             if kind == MATERIAL:
                 doc = c4d.documents.GetActiveDocument()
-                if _rs_active(doc):
+                if _need_rs(doc):
                     self._status(apply_material(doc, a, new=True, assign_to_selection=False))
+                    CONFIG.add_recent(a[1])
             else:
                 self.apply(a, new=True)
         elif res in (M_FAV, M_UNFAV):
-            CONFIG.set_favorite(a[1], res == M_FAV)
-            self._fill_combo(keep=self.current)
-            self._status("%s %s" % ("Added" if res == M_FAV else "Removed", a[2]))
+            self.toggle_favorite(a)
         elif res == M_EXPLORER:
             storage.ShowInFinder((a[4] or a[3]) if kind == MATERIAL else a[3], False)
 
@@ -1648,6 +1802,8 @@ class Panel(gui.GeDialog):
             return
         pt = ctypes.wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
+        if not _ours(pt):                                # a right-click in another app on top of the panel
+            return
         o = self.Local2Screen()
         x, y = pt.x - o["x"], pt.y - o["y"]
         for gid, value in RESETS.items():
@@ -1678,6 +1834,40 @@ class Panel(gui.GeDialog):
         self._fill_kinds()
         self._status("%s: %s" % (os.path.basename(folder), KIND_NAME[kind] if kind else "sorted by name"))
 
+    def folders_menu(self):
+        """Add an asset folder, or take one out of the library (the files stay on disk)."""
+        roots = CONFIG.data["roots"]
+        bc = c4d.BaseContainer()
+        bc.InsData(M_ADD, "Add Folder...")
+        if roots:
+            sub = c4d.BaseContainer()
+            sub.InsData(1, "Remove from Library")
+            for i, r in enumerate(roots):
+                sub.InsData(M_ROOT0 + i, r if os.path.isdir(r) else r + "  (not found)")
+            bc.SetContainer(M_ROOT0 - 1, sub)
+        res = gui.ShowPopupDialog(cd=None, bc=bc, x=c4d.MOUSEPOS, y=c4d.MOUSEPOS)
+        if res == M_ADD:
+            folder = storage.LoadDialog(flags=c4d.FILESELECT_DIRECTORY, title="Add an asset folder")
+            if not folder:
+                return
+            if any(_inside(folder, r) for r in roots):
+                self._status("%s is already in the library" % folder)
+                return
+            roots.append(folder)
+            kind = self.ask_folder_kind()
+            if kind:
+                CONFIG.data.setdefault("folder_kinds", {})[folder] = kind
+            CONFIG.save()
+            LIBRARY.start_scan()
+            self.scan_msg = "Scanning..."
+            self._status()
+        elif M_ROOT0 <= res < M_ROOT0 + len(roots):
+            gone = roots.pop(res - M_ROOT0)
+            CONFIG.save()
+            LIBRARY.rebuild()
+            self._fill_kinds()
+            self._status("Removed %s (files untouched)" % gone)
+
     def ask_folder_kind(self):
         """+ Folder: what does it hold? Auto keeps the name-based guess."""
         bc = c4d.BaseContainer()
@@ -1691,12 +1881,14 @@ class Panel(gui.GeDialog):
     # ------------------------------------------------------------ scene state
 
     def _pull_scene(self):
+        self.stale = False
         doc = c4d.documents.GetActiveDocument()
         used = set()
         if self.kind == HDRI:
-            dome = find_dome(doc)
+            domes = find_domes(doc)
+            dome = find_dome(doc, domes)
             self.active = light_path(dome, RS_DOME_TEX)
-            used = set(light_path(d, RS_DOME_TEX) for d in find_domes(doc))
+            used = set(light_path(d, RS_DOME_TEX) for d in domes)
             on = dome is not None
             for g in (SL_ROT, SL_EXP, CK_BG):
                 self.Enable(g, on)
@@ -1802,8 +1994,8 @@ class Panel(gui.GeDialog):
         if self.scan_msg and LIBRARY.busy():
             parts.append(self.scan_msg)
         shown = len(self.items)
-        parts.append("%d item%s" % (shown, "" if shown == 1 else "s") if shown == len(self.all_items)
-                     else "%d of %d" % (shown, len(self.all_items)))
+        parts.append("%d found in all %s" % (shown, KIND_NAME[self.kind]) if self.GetString(E_SEARCH).strip()
+                     else "%d item%s" % (shown, "" if shown == 1 else "s"))
         if not self.ffmpeg:
             parts.append("ffmpeg not found - fewer thumbnails")
         elif self.pending:
@@ -1826,20 +2018,13 @@ class Panel(gui.GeDialog):
                 self._status()
             elif cid == B_REFRESH:
                 full = bool(msg.GetInt32(c4d.BFM_ACTION_QUAL) & c4d.QSHIFT)
+                for src in [k for k, v in self.bitmaps.items() if v is False]:
+                    self.bitmaps.pop(src)                # give failed thumbnails another go
                 if LIBRARY.start_scan(full):
                     self.scan_msg = "Re-reading everything..." if full else "Scanning..."
                     self._status()
             elif cid == B_ADDROOT:
-                folder = storage.LoadDialog(flags=c4d.FILESELECT_DIRECTORY, title="Add an asset folder")
-                if folder and folder not in CONFIG.data["roots"]:
-                    CONFIG.data["roots"].append(folder)
-                    kind = self.ask_folder_kind()
-                    if kind:
-                        CONFIG.data.setdefault("folder_kinds", {})[folder] = kind
-                    CONFIG.save()
-                    LIBRARY.start_scan()
-                    self.scan_msg = "Scanning..."
-                    self._status()
+                self.folders_menu()
             elif cid == SL_SIZE:
                 CONFIG.data["size"] = self.GetInt32(SL_SIZE)
                 if not msg.GetBool(c4d.BFM_ACTION_INDRAG):
@@ -1897,6 +2082,9 @@ class Panel(gui.GeDialog):
     def CoreMessage(self, id, msg):
         if id == c4d.EVMSG_CHANGE and not self.in_undo:
             try:
+                if not self.IsVisible():                 # a hidden tab doesn't need to walk the scene
+                    self.stale = True
+                    return gui.GeDialog.CoreMessage(self, id, msg)
                 before = (self.active, frozenset(self.used))
                 self._pull_scene()
                 if before != (self.active, frozenset(self.used)):

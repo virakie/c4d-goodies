@@ -6,7 +6,7 @@ The heavy lifting runs in an external Python process (eyeballer_service.pyw, num
 sends it commands over UDP and draws the frames it publishes in shared memory.
 
 In the image:  click = pin a probe (max 4) - right-click a probe = remove it - hover = live readout
-               keys 0-8 = view, R = reference on/off
+               keys 0-8 = view, R = reference on/off, S = snapshot as reference
 """
 import ctypes, json, mmap, os, socket, struct, subprocess, time
 import c4d
@@ -37,6 +37,7 @@ SOURCE_NAMES = ["Auto", "Viewport", "Redshift RenderView", "Octane Live Viewer",
 RESOLVED = ["viewport", "renderview", "octane", "area"]
 RESOLVED_NAMES = {"viewport": "Viewport", "renderview": "RenderView", "octane": "Octane", "area": "Screen area"}
 SCOPES = ["Waveform", "RGB Parade", "Vectorscope", "Histogram", "CIE Chromaticity", "Match"]
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".tga")
 SCOPE_HEIGHTS = [("Small", 150), ("Medium", 210), ("Large", 300)]
 STATE_OK, STATE_NO_VIEWPORT, STATE_NO_RV, STATE_NO_AREA, STATE_PAUSED, STATE_NO_OCTANE = 0, 1, 2, 3, 4, 5
 IPR_START, RS_RENDERVIEW = 1040206, 1038666            # Redshift "Start RenderView IPR" / "RS RenderView"
@@ -44,7 +45,7 @@ PLUGIN_ID = 1066610                                    # local id, kept from v1 
 
 # --- gadget ids
 G_TOP, G_ADJ, G_VIEW, G_SCOPES, G_SCOPEBAR, G_SCOPEUA, G_BODY = 1000, 1001, 1002, 1003, 1004, 1005, 1006
-CB_SOURCE, CB_VIEW, CK_REF, TX_STATUS, TX_HINT = 1100, 1101, 1102, 1103, 1104
+CB_SOURCE, CB_VIEW, CK_REF, TX_STATUS, TX_HINT, B_SNAP = 1100, 1101, 1102, 1103, 1104, 1105
 CB_SCOPECOUNT, CB_SLOT0 = 1200, 1210                   # 1210..1213
 SL = {1300: ("notan_lo", "Shadow level", 0.18), 1301: ("notan_hi", "Highlight level", 0.55),
       1302: ("accent", "Accent strength", 0.35), 1303: ("exposure", "Exposure offset", 0.0),
@@ -53,7 +54,7 @@ CB_VECZOOM = 1310
 # --- menu ids
 M_SRC0 = 2000                                          # 2000..2004
 M_TRIM, M_TRIMRESET, M_IPR = 2010, 2011, 2012
-M_REFPASTE, M_REFLOAD, M_REFSHOW, M_REFCLEAR = 2020, 2021, 2022, 2023
+M_REFPASTE, M_REFLOAD, M_REFSHOW, M_REFCLEAR, M_REFSNAP = 2020, 2021, 2022, 2023, 2024
 M_PINSCLEAR = 2030
 M_ADJ, M_ADJRESET, M_BALANCE = 2040, 2041, 2042
 M_PRESET0 = 2090                                       # 2090.. balance targets, same order as the service's list
@@ -213,6 +214,7 @@ class ImageArea(gui.GeUserArea):
             ch = (msg[c4d.BFM_INPUT_ASC] or "").lower()
             if ch.isdigit() and int(ch) <= 8: self.panel.record("mode"); self.panel.set_view(int(ch)); return True
             if ch == "r": self.panel.record("ref"); send("ref toggle"); return True
+            if ch == "s": send("ref snap"); return True
             return False
         if not self.is_view or msg[c4d.BFM_INPUT_DEVICE] != c4d.BFM_INPUT_MOUSE: return False
         m = local_mouse(self)
@@ -234,6 +236,7 @@ class Panel(gui.GeDialog):
         self.scope_count = -1
         self.height_idx = 1
         self.last_ping = 0.0
+        self.was_shown = True
         self.last_size = None
         self.shown = {}
         self.history, self.future, self._undo_tag, self._undo_t = [], [], None, 0.0
@@ -262,6 +265,7 @@ class Panel(gui.GeDialog):
         self.MenuAddString(M_IPR, "Start Redshift IPR")
         self.MenuSubEnd()
         self.MenuSubBegin("Reference")
+        self.MenuAddString(M_REFSNAP, "Snapshot this frame (before / after)")
         self.MenuAddString(M_REFPASTE, "Paste from clipboard")
         self.MenuAddString(M_REFLOAD, "Load image...")
         self.MenuAddSeparator()
@@ -306,6 +310,7 @@ class Panel(gui.GeDialog):
             self.AddComboBox(CB_SCOPECOUNT, c4d.BFH_LEFT, 60)
             for n, label in enumerate(("Off", "1", "2", "3", "4")): self.AddChild(CB_SCOPECOUNT, n, label)
             self.AddCheckbox(CK_REF, c4d.BFH_LEFT, 0, 0, "Reference")
+            self.AddButton(B_SNAP, c4d.BFH_LEFT, 0, 0, "Snapshot")
             self.AddStaticText(TX_STATUS, c4d.BFH_SCALEFIT, name="")
             self.GroupEnd()
         self.AddStaticText(TX_HINT, c4d.BFH_SCALEFIT, name="")
@@ -428,6 +433,8 @@ class Panel(gui.GeDialog):
         if want != self.scope_count:
             self.build_scopes(want, info.get("slots", []))
         p = info.get("params", {})
+        if not changed("menus", json.dumps([p, info["source"], info["ref"], info["ref_shown"], self.adj_open, bool(self.history),
+                                            bool(self.future), self.height_idx], sort_keys=True)): return
         for mid, fps in ((M_FPS10, 10), (M_FPS20, 20), (M_FPS30, 30)): self.MenuInitString(mid, True, int(p.get("max_fps", 30)) == fps)
         for i, s in enumerate(SOURCES): self.MenuInitString(M_SRC0 + i, True, info["source"] == s)
         self.MenuInitString(M_REFSHOW, info["ref"], info["ref"] and info["ref_shown"])
@@ -498,6 +505,15 @@ class Panel(gui.GeDialog):
     def Message(self, msg, result):
         if msg.GetId() == c4d.BFM_INPUT and msg[c4d.BFM_INPUT_DEVICE] == c4d.BFM_INPUT_KEYBOARD and self.undo_key(msg):
             return True
+        if msg.GetId() == c4d.BFM_DRAGRECEIVE:                   # drop an image on the panel = reference
+            info = self.GetDragObject(msg)
+            if info and info.get("type") == c4d.DRAGTYPE_FILES:
+                obj = info.get("object")
+                files = [f for f in ([obj] if isinstance(obj, str) else list(obj or []))
+                         if isinstance(f, str) and f.lower().endswith(IMAGE_EXTS)]
+                if not files: return self.SetDragDestination(c4d.MOUSE_FORBIDDEN)
+                if msg.GetInt32(c4d.BFM_DRAG_FINISHED): send("ref load " + files[0]); return True
+                return self.SetDragDestination(c4d.MOUSE_POINT_HAND)
         return gui.GeDialog.Message(self, msg, result)
 
     def Command(self, id, msg):
@@ -527,6 +543,7 @@ class Panel(gui.GeDialog):
         elif id == M_TRIM: send("pick")
         elif id == M_TRIMRESET: send("trim reset")
         elif id == M_IPR: c4d.CallCommand(RS_RENDERVIEW); c4d.CallCommand(IPR_START); send("source auto")
+        elif id in (M_REFSNAP, B_SNAP): send("ref snap")
         elif id == M_REFPASTE: send("ref paste")
         elif id == M_REFLOAD:
             path = c4d.storage.LoadDialog(c4d.FILESELECTTYPE_IMAGES, "Reference image")
@@ -559,15 +576,19 @@ class Panel(gui.GeDialog):
                               "View: how to look at it (Brightness, Light & Shadow, Exposure Zones, ...). Keys 0-8 switch views.\n"
                               "Scopes: pick 1-4 and choose each one from its menu. Match compares yours with the reference.\n\n"
                               "In the image: hover for a readout, click to pin a probe (up to 4), right-click a probe to remove it.\n"
-                              "Reference: paste or load a still to see it side by side and in the scopes (orange). R toggles it.\n\n"
+                              "Reference: paste, load or drop a still to see it side by side and in the scopes (orange). R toggles it.\n"
+                              "Snapshot (S): freeze this frame as the reference, then change your lights and compare.\n\n"
                               "Ctrl+Z / Ctrl+Shift+Z undo and redo panel changes (views, scopes, adjustments) while the panel has focus.")
         return True
 
     def Timer(self, msg):
         global _svc_error
         now = time.time()
+        shown = bool(self.IsVisible())
+        if shown != self.was_shown: self.was_shown = shown; self.last_ping = 0.0     # tell the engine at once
         if now - self.last_ping > 1.0:
-            ensure_service(); send("ping"); self.send_bg(); self.last_size = None; self.send_size(); self.last_ping = now
+            ensure_service(); send("ping"); send("show %d" % shown); self.send_bg(); self.last_size = None; self.send_size(); self.last_ping = now
+        if not shown: return                                      # hidden tab: the engine sleeps, so do we
         self.view.poll_hover()
         if not self.frame: return
         f = self.frame.read()

@@ -25,6 +25,7 @@ the corners of each object's bounding box, not every point (MW's approach) -
 conservative and fast on heavy meshes.
 """
 
+import ctypes
 import json
 import os
 import traceback
@@ -195,6 +196,16 @@ def draw_rect(bd, x0, y0, x1, y1, colour):
     bd.DrawLine2D(c4d.Vector(x0, y1, 0), c4d.Vector(x0, y0, 0))
 
 
+def is_render_view(doc, bd):
+    """The render view, or another view through the same camera. In a split
+    layout the frame means nothing over the view you model in."""
+    rbd = doc.GetRenderBaseDraw()
+    if rbd is None or bd == rbd:
+        return True
+    cam = bd.GetSceneCamera(doc)
+    return cam is not None and cam == rbd.GetSceneCamera(doc)
+
+
 class RegionFrame(plugins.ObjectData):
     """Draws the active render region in the camera view. Renders nothing."""
 
@@ -203,7 +214,7 @@ class RegionFrame(plugins.ObjectData):
             return c4d.DRAWRESULT_SKIP
         try:
             doc = op.GetDocument()
-            if doc is None or TOOL.dragging:
+            if doc is None or TOOL.dragging or not is_render_view(doc, bd):
                 return c4d.DRAWRESULT_OK
             on, (u0, v0, u1, v1) = get_region(doc)
             if not on:
@@ -400,12 +411,17 @@ def fit_to_selection(doc, border_px, whole_range):
         end = doc.GetLoopMaxTime().GetFrame(fps)
         try:
             for f in range(start, end + 1):
+                if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    return "Fit cancelled"
+                c4d.StatusSetText("Fitting the region: frame %d of %d (Esc cancels)" % (f, end))
+                c4d.StatusSetBar(int(100 * (f - start) / max(1, end - start)))
                 doc.SetTime(c4d.BaseTime(f, fps))
                 doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
                 b = project_box(rbd, objs)
                 if b:
                     boxes.append(b)
         finally:
+            c4d.StatusClear()
             doc.SetTime(original)
             doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
     else:

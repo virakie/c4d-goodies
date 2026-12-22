@@ -11,7 +11,7 @@ Built with the help of LLMs. I test everything in my own work, but if you avoid 
 ## Tools
 
 ### ![](img/icons/Library.png) Library _(Redshift)_
-Asset browser for your own folders: PBR materials, HDRIs, imperfections, light maps, gobos, bokeh, IES and LUTs (Redshift's own included). Click to apply, drag materials onto objects, arrow keys to flip through looks. Add folders with **+ Folder**. Thumbnails need [ffmpeg](https://ffmpeg.org/).
+Asset browser for your own folders: PBR materials, HDRIs, imperfections, light maps, gobos, bokeh, IES and LUTs (Redshift's own included). Click to apply, drag materials onto objects, arrow keys to flip through looks. Click the star on a thumbnail to keep it in Favorites, Ctrl+wheel resizes. Add or remove folders with **Folders...**. Thumbnails need [ffmpeg](https://ffmpeg.org/).
 
 No assets are included: Library browses folders/subfolders you already own, and cleverly filters into their category.
 
@@ -50,7 +50,7 @@ Blender-style rename popup. `Name_##` numbers, `*_suffix` adds a suffix, `old>ne
 ---
 
 ### ![](img/icons/Eyeballer.png) Eyeballer _(Windows)_
-Live look-dev views of the viewport or Redshift RenderView (brightness, light & shadow, exposure zones, saturation…) with DaVinci-style scopes. Needs Python 3 with `pip install numpy pillow pywin32`. Good if you don't trust your eyes.
+Live look-dev views of the viewport or Redshift RenderView (brightness, light & shadow, exposure zones, saturation…) with DaVinci-style scopes. **Snapshot** freezes the current frame so you can compare before and after. Needs Python 3 with `pip install numpy pillow pywin32`. Good if you don't trust your eyes.
 
 https://github.com/user-attachments/assets/23fb22d4-fa0d-4fe6-a2d7-0b1ebfffed84
 
@@ -88,11 +88,6 @@ Images to planes with matching materials (Redshift, Octane or Standard).
 
 ### ![](img/icons/Localize.png) Localize Textures
 Copies all textures next to the scene and relinks them.
-
----
-
-### ![](img/icons/Timelapse.png) Timelapse _(Windows)_
-Records your working session as a timelapse, skipping idle time. Needs [ffmpeg](https://ffmpeg.org/).
 
 ---
 

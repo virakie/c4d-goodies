@@ -1,4 +1,4 @@
-"""Localize - pull every texture and file the scene uses into ./tex next to
+r"""Localize - pull every texture and file the scene uses into ./tex next to
 the .c4d, relink to it, and save the scene in place. Ready to zip and hand
 to someone else.
 
@@ -69,6 +69,10 @@ def _backup(doc, folder):
     dst_dir = os.path.join(folder, "backup")
     os.makedirs(dst_dir, exist_ok=True)
     dst = os.path.join(dst_dir, "%s_pre-localize%s" % (stem, ext))
+    n = 2
+    while os.path.exists(dst):                       # keep the backup of the untouched original
+        dst = os.path.join(dst_dir, "%s_pre-localize_%d%s" % (stem, n, ext))
+        n += 1
     shutil.copy2(src, dst)
     return dst
 
