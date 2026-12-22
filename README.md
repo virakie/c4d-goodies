@@ -11,7 +11,7 @@ Built with the help of LLMs. I test everything in my own work, but if you avoid 
 ## Tools
 
 ### ![](img/icons/Library.png) Library _(Redshift)_
-Asset browser for your own folders: PBR materials, HDRIs, imperfections, light maps, gobos, bokeh, IES and LUTs (Redshift's own included). Click to apply, drag materials onto objects, arrow keys to flip through looks. Click the star on a thumbnail to keep it in Favorites, Ctrl+wheel resizes. Add or remove folders with **Folders...**. Thumbnails need [ffmpeg](https://ffmpeg.org/).
+Asset browser for your own folders: PBR materials, HDRIs, imperfections, light maps, gobos, bokeh, IES and LUTs (Redshift's own included). Click to apply, arrow keys to flip through looks. Click the star on a thumbnail to keep it in Favorites, Ctrl+wheel resizes. Add or remove folders with **Folders...**. Thumbnails need [ffmpeg](https://ffmpeg.org/).
 
 No assets are included: Library browses folders/subfolders you already own, and cleverly filters into their category.
 

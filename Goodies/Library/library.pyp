@@ -7,7 +7,6 @@ HDRIs, imperfection maps, light maps, gobos, IES profiles. Redshift.
                          into the selected material's roughness. Light map /
                          gobo / IES: onto the selected light, else a new one
     Shift+click          the same, but always new (new material, dome, light)
-    drag a material      onto objects in the viewport or Object Manager
     right-click          the other options, Favorites, Show in Explorer
     drop .hdr/.exr       onto the panel from Explorer: goes on the dome
     right-click a slider resets it
@@ -1313,25 +1312,6 @@ class Grid(gui.GeUserArea):
                 _log_error("hover")
         return gui.GeUserArea.Message(self, msg, result)
 
-    def _dragged(self, msg):
-        """Mouse held and moved a few pixels: a drag, not a click."""
-        x = msg.GetInt32(c4d.BFM_INPUT_X)
-        y = msg.GetInt32(c4d.BFM_INPUT_Y)
-        self.MouseDragStart(c4d.KEY_MLEFT, x, y, c4d.MOUSEDRAGFLAGS_DONTHIDEMOUSE | c4d.MOUSEDRAGFLAGS_NOMOVE)
-        dx = dy = 0
-        moved = False
-        while True:
-            res, mx, my, channels = self.MouseDrag()
-            if res != c4d.MOUSEDRAGRESULT_CONTINUE:
-                break
-            dx += mx
-            dy += my
-            if abs(dx) + abs(dy) > 6:
-                moved = True
-                break
-        self.MouseDragEnd()
-        return moved
-
     def InputEvent(self, msg):
         try:
             if msg.GetInt32(c4d.BFM_INPUT_DEVICE) == c4d.BFM_INPUT_KEYBOARD:
@@ -1348,10 +1328,7 @@ class Grid(gui.GeUserArea):
                     self.p.toggle_favorite(a)
                     return True
                 shift = bool(msg.GetInt32(c4d.BFM_INPUT_QUALIFIER) & c4d.QSHIFT)
-                if a[0] == MATERIAL and self._dragged(msg):
-                    self.p.drag_material(self, msg, a)
-                else:
-                    self.p.apply(a, new=shift)
+                self.p.apply(a, new=shift)
                 return True
             if ch == c4d.BFM_INPUT_MOUSERIGHT:
                 a, _ = self._hit(msg)
@@ -1709,38 +1686,6 @@ class Panel(gui.GeDialog):
         self._pull_scene()
         self.grid.Redraw()
         self._status(msg)
-
-    def drag_material(self, ua, msg, a):
-        """Build the material, then hand it to C4D's own drag: dropping on an
-        object assigns it. A drag that lands nowhere is undone."""
-        doc = c4d.documents.GetActiveDocument()
-        if not _need_rs(doc):
-            self._status("Library: Redshift isn't the render engine")
-            return
-        doc.StartUndo()
-        try:
-            mat, created = get_material(doc, a)
-        finally:
-            doc.EndUndo()
-        c4d.EventAdd()
-        ua.HandleMouseDrag(msg, c4d.DRAGTYPE_ATOMARRAY, [mat], 0)
-        if created and not self._material_used(doc, mat):
-            doc.DoUndo(False)
-            c4d.EventAdd()
-            self._status("Drop a material onto an object to assign it")
-            return
-        CONFIG.add_recent(a[1])
-        self._pull_scene()
-        self.grid.Redraw()
-        self._status("Material: %s" % a[2])
-
-    @staticmethod
-    def _material_used(doc, mat):
-        for op in _walk(doc):
-            for t in op.GetTags():
-                if t.GetType() == c4d.Ttexture and t.GetMaterial() == mat:
-                    return True
-        return False
 
     def context_menu(self, a):
         kind = a[0]

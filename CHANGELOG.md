@@ -3,6 +3,7 @@
 **1.5.0** _(23.12.2026)_
 - Library: search covers the whole category, a Recent collection, click the star to favourite, full name on hover, Ctrl+wheel resizes thumbnails. **Folders...** can also remove a folder from the library.
 - Library: offers to switch the scene to Redshift when it isn't the render engine. An unplugged drive no longer empties the library.
+- Library: materials are no longer dragged out of the panel. Click one to put it on the selected objects.
 - Library: smoother scrolling, going back to a collection is instant, and nothing runs while the panel is a hidden tab.
 - Eyeballer: **Snapshot** (or S) freezes the current frame as the reference for before / after. Drop an image on the panel to use it as the reference. Pasted references survive a restart.
 - Eyeballer: stops capturing while its tab is hidden, and only recalculates when the image changes. One unreadable image can no longer freeze the panel.
